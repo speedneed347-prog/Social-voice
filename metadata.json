@@ -1,0 +1,6 @@
+{
+  "name": "PrivateLink",
+  "description": "Peer-to-peer end-to-end encrypted Android messenger using WebRTC DataChannel, Signal Protocol, and your Render signaling server.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
