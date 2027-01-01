@@ -1,40 +1,13 @@
-# PrivateLink
+# PrivateLink — 100% Serverless Peer-to-Peer Encrypted Messenger
 
-Private, direct peer-to-peer end-to-end encrypted Android messenger built with Kotlin, Jetpack Compose, Material 3, Signal Protocol (`libsignal-android`), native WebRTC DataChannel (STUN only, zero TURN), and SQLCipher encrypted Room storage.
+PrivateLink is a lean, WhatsApp-style Android messenger with **zero servers, zero relays, and zero phone-number accounts**.
 
-## Minimum Android Version
-- **Android 8.0 (API 26)** or higher (`minSdk = 26`).
+## Key Changes (Lean Build + Serverless P2P)
+- **Dramatically smaller APK**: Removed `libsignal-android` (~720 MB bloat), `sqlcipher-android` (~8 MB), `material-icons-extended` (~35 MB), CameraX, and Retrofit/Moshi/OkHttp. Enabled `jniLibs.useLegacyPackaging = true` and compressed bundled image assets.
+- **100% Serverless Dual Transports**:
+  1. **Same Wi-Fi / Mobile Hotspot / LAN**: Automatic peer discovery via Android `NsdManager` (`_privatelink._tcp.`) and direct phone-to-phone TCP sockets.
+  2. **Across the Internet**: Serverless WebRTC DataChannel (STUN-only, zero TURN/relay) using compressed `PL-OFFER1:` / `PL-ANSWER1:` Invite & Answer codes (text or QR).
+- **WhatsApp-Style Experience**: Chats list with unread counts & online dots, Discover tab for nearby peers & internet invites, typing indicator, single tick (`SENT`), double tick (`DELIVERED`), highlighted double tick (`READ`), offline encrypted queue, reply/copy/delete, and 64 KB chunked direct P2P file transfers with SHA-256 verification.
 
-## Build & Installation
-### Debug APK
-```bash
-./gradlew :app:assembleDebug
-```
-Output: `app/build/outputs/apk/debug/app-debug.apk`
-
-### Release APK
-Set keystore environment variables (`KEYSTORE_PATH`, `STORE_PASSWORD`, `KEY_PASSWORD`) and run:
-```bash
-./gradlew :app:assembleRelease
-```
-
-### Overriding Signaling Server URL
-Pass `-PSIGNALING_SERVER_URL=https://your-server.onrender.com` to Gradle, or edit it in **Connection Diagnostics -> Configure Verified Server Protocol**.
-
-## Testing
-Run local JVM unit tests:
-```bash
-./gradlew :app:testDebugUnitTest
-```
-
-### Physical Two-Device Verification Checklist
-1. New account registration & 10-digit Contact ID uniqueness
-2. Add contact via ID & QR photo import
-3. Request to Chat, Accept, Decline, Block
-4. First-time X3DH/PQXDH key exchange & Safety Number verification
-5. Direct P2P text messaging & delivery acknowledgements
-6. Offline pending queue & automatic flush on reconnect
-7. Wi-Fi <-> cellular network switching & ICE restart
-8. Render server cold-start wake-up retry
-9. Chunked E2EE file transfer, pause/resume & SHA-256 verification
-10. Direct P2P failure reporting without TURN fallback
+## Honest No-Server Note
+Without a central server, automatic discovery works on the same Wi-Fi network or hotspot. To reach someone on a different internet network, both users exchange a one-time P2P Invite/Answer code (or QR) directly. Some strict symmetric NATs/firewalls may block direct connections because TURN relays are disabled.

@@ -23,8 +23,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
 /**
- * Optional Always Connected Mode foreground service (remoteMessaging type).
- * Displays a persistent status notification and honestly communicates Android's Doze limitations.
+ * Optional Always Connected foreground service for serverless LAN + WebRTC P2P listening.
  */
 class PrivateLinkForegroundService : Service() {
 
@@ -55,18 +54,19 @@ class PrivateLinkForegroundService : Service() {
         val app = applicationContext as? PrivateLinkApp
         if (app != null) {
             scope.launch {
-                app.container.repository.diagnostics.collectLatest { snap ->
-                    val statusText = when {
-                        !snap.isProtocolConfigured -> "Server protocol setup needed · Local E2EE ready"
-                        snap.p2pPhase.label == "P2P Connected" -> "Direct P2P DataChannel active"
-                        else -> "${snap.webSocketStatus.label} · ${snap.p2pPhase.label}"
-                    }
-                    val nm = getSystemService(NotificationManager::class.java)
-                    nm?.notify(NOTIFICATION_ID, buildNotification(statusText))
-                }
+                app.container.repository.startLanService()
             }
             scope.launch {
-                app.container.repository.reconnectSignaling()
+                app.container.repository.diagnostics.collectLatest { snap ->
+                    val connectedTotal = snap.connectedLanCount + snap.connectedWebRtcCount
+                    val statusText = when {
+                        connectedTotal > 0 -> "Connected to $connectedTotal peer(s) directly · Zero server"
+                        snap.discoveredLanCount > 0 -> "${snap.discoveredLanCount} nearby peer(s) on Wi-Fi"
+                        else -> "Listening on Wi-Fi (:${snap.localListenPort}) · Zero server"
+                    }
+                    getSystemService(NotificationManager::class.java)
+                        ?.notify(NOTIFICATION_ID, buildNotification(statusText))
+                }
             }
         }
 

@@ -1,5 +1,7 @@
 package com.example.domain
 
+import com.example.p2p.LanPeerManager
+
 enum class RelationshipStatus {
     NONE,
     PENDING_OUTGOING,
@@ -42,74 +44,60 @@ enum class TransferStatus {
     }
 }
 
+enum class P2pTransport {
+    NONE,
+    LAN,
+    WEBRTC
+}
+
 /**
- * Honest connection lifecycle states. P2P_CONNECTED is ONLY emitted when a real
- * WebRTC DataChannel reaches State.OPEN.
+ * Honest serverless connection states.
  */
 enum class ConnectionPhase(val label: String) {
     OFFLINE("Offline"),
-    WAITING_FOR_SIGNALING("Waiting for Signaling Server"),
-    PROTOCOL_NOT_CONFIGURED("Server Protocol Not Configured"),
-    SERVER_SLEEPING("Waking Render Server"),
-    CONNECTING("Connecting"),
-    RECONNECTING("Reconnecting"),
-    P2P_CONNECTED("P2P Connected"),
-    DIRECT_CONNECTION_FAILED("Direct Connection Failed"),
-    PEER_OFFLINE("Peer Offline")
-}
+    DISCOVERING("Scanning Nearby Wi-Fi..."),
+    CONNECTING("Connecting P2P..."),
+    RECONNECTING("Reconnecting..."),
+    LAN_CONNECTED("Direct LAN P2P"),
+    WEBRTC_CONNECTED("Direct Internet P2P"),
+    DIRECT_CONNECTION_FAILED("Direct P2P Failed"),
+    PEER_OFFLINE("Peer Offline");
 
-enum class ServerHealthStatus(val label: String) {
-    UNKNOWN("Not Checked"),
-    CHECKING("Checking Server..."),
-    WAKING_UP("Waking Up (Exponential Backoff)"),
-    REACHABLE("HTTPS Reachable"),
-    UNREACHABLE("Unreachable"),
-    ERROR("HTTP Error")
-}
-
-enum class WebSocketStatus(val label: String) {
-    NOT_CONFIGURED("Not Configured"),
-    DISCONNECTED("Disconnected"),
-    CONNECTING("Connecting WSS..."),
-    CONNECTED("WSS Connected"),
-    AUTHENTICATED("Authenticated"),
-    ERROR("Connection Error")
+    val isConnected: Boolean
+        get() = this == LAN_CONNECTED || this == WEBRTC_CONNECTED
 }
 
 enum class E2eeSessionStatus(val label: String) {
-    NOT_ESTABLISHED("Not Established"),
-    ESTABLISHING("Establishing X3DH/PQXDH..."),
-    ESTABLISHED_UNVERIFIED("Identity Verification Required"),
+    NOT_ESTABLISHED("Handshake Pending"),
+    ESTABLISHING("Negotiating E2EE..."),
+    ESTABLISHED_UNVERIFIED("Encrypted · Unverified"),
     VERIFIED("Encryption Verified"),
     KEY_CHANGED_WARNING("Identity Key Changed!"),
-    FAILED("Encryption Verification Failed")
+    FAILED("Handshake Failed")
 }
 
 data class DiagnosticsSnapshot(
-    val serverBaseUrl: String,
-    val isProtocolConfigured: Boolean,
-    val serverHealthStatus: ServerHealthStatus = ServerHealthStatus.UNKNOWN,
-    val serverHttpCode: Int? = null,
-    val serverLatencyMs: Long? = null,
-    val lastHealthCheckAt: Long? = null,
-    val wakeAttempts: Int = 0,
-    val webSocketStatus: WebSocketStatus = WebSocketStatus.NOT_CONFIGURED,
-    val lastSignalingConnectedAt: Long? = null,
-    val stunStatus: String = "Configured (STUN Only · No TURN)",
+    val isServerless: Boolean = true,
+    val nsdStatus: String = "Idle",
+    val localIpAddress: String? = null,
+    val localListenPort: Int = 0,
+    val discoveredLanCount: Int = 0,
+    val connectedLanCount: Int = 0,
+    val connectedWebRtcCount: Int = 0,
+    val stunStatus: String = "STUN Only · Zero TURN · Zero Server",
     val stunServers: List<String> = emptyList(),
     val turnEnabled: Boolean = false,
     val relayEnabled: Boolean = false,
     val iceGatheringState: String = "NEW",
     val iceConnectionState: String = "NEW",
     val dataChannelState: String = "CLOSED",
-    val p2pPhase: ConnectionPhase = ConnectionPhase.OFFLINE,
+    val p2pPhase: ConnectionPhase = ConnectionPhase.DISCOVERING,
     val e2eeStatus: E2eeSessionStatus = E2eeSessionStatus.NOT_ESTABLISHED,
     val pendingMessageCount: Int = 0,
     val pendingTransferCount: Int = 0,
-    val lastReconnectAttemptAt: Long? = null,
     val networkType: String = "Unknown",
     val lastError: String? = null,
-    val missingProtocolFields: List<String> = emptyList()
+    val discoveredPeers: List<LanPeerManager.DiscoveredLanPeer> = emptyList()
 )
 
 sealed interface AppUiState<out T> {

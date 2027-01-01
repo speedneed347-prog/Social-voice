@@ -1,17 +1,17 @@
 <resources>
     <string name="app_name">PrivateLink</string>
-    <string name="tagline">Direct peer-to-peer encrypted messaging</string>
+    <string name="tagline">Serverless peer-to-peer encrypted messenger</string>
     <string name="request_to_chat">REQUEST TO CHAT</string>
     <string name="notification_channel_name">Background Connectivity</string>
-    <string name="notification_channel_desc">Persistent status when Always Connected mode is enabled.</string>
+    <string name="notification_channel_desc">Persistent status when Always Connected P2P mode is enabled.</string>
     <string name="notification_action_stop">Stop</string>
-    <string name="notification_title">PrivateLink Active</string>
-    <string name="notification_text_waiting">Monitoring direct P2P readiness (Android may throttle in Doze)</string>
-    <string name="server_url_label">Signaling Server</string>
-    <string name="turn_disabled_notice">TURN / Relay Disabled · Direct P2P Only</string>
+    <string name="notification_title">PrivateLink P2P Active</string>
+    <string name="notification_text_waiting">Listening for nearby Wi-Fi &amp; direct P2P peers</string>
+    <string name="serverless_badge">100% Serverless · Zero Relay · E2EE</string>
+    <string name="turn_disabled_notice">Zero Server · Direct LAN &amp; WebRTC STUN Only</string>
     <string name="error_invalid_contact_id">Enter a valid 10-digit Contact ID (numbers only).</string>
-    <string name="error_protocol_unconfigured">Signaling server protocol contract is not yet configured. Open Connection Diagnostics to enter your server endpoints.</string>
-    <string name="error_p2p_unavailable">Direct peer-to-peer connection unavailable. Messages stay queued on your device and are never routed through the signaling server.</string>
-    <string name="background_honest_note">Android battery optimization, Doze mode, and OEM task killers may pause background sockets. Always Connected mode uses a foreground service to maintain readiness where permitted, but cannot guarantee an unbreakable 24/7 connection.</string>
-    <string name="offline_queue_note">Pending messages and files are stored encrypted on this device only. Uninstalling the app or clearing app data will permanently delete unsent items.</string>
+    <string name="error_p2p_unavailable">Direct peer-to-peer connection unavailable. Messages stay encrypted in your local queue until the peer reconnects.</string>
+    <string name="serverless_honest_note">PrivateLink uses zero servers. Devices on the same Wi-Fi or hotspot discover each other automatically. Across different internet networks, exchange a one-time P2P Invite/Answer code or QR to connect directly.</string>
+    <string name="background_honest_note">Android battery optimization, Doze mode, and OEM task killers may pause background listeners. Always Connected mode uses a foreground service where permitted, but cannot guarantee an unbreakable 24/7 connection.</string>
+    <string name="offline_queue_note">Pending messages and files are stored encrypted on this device only. Uninstalling the app or clearing app data permanently deletes unsent items.</string>
 </resources>

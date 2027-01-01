@@ -22,9 +22,6 @@ android {
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
-    val signalingUrl = (project.findProperty("SIGNALING_SERVER_URL") as? String)
-      ?: "https://private-server-bh2t.onrender.com"
-    buildConfigField("String", "SIGNALING_SERVER_URL", "\"$signalingUrl\"")
     buildConfigField(
       "String",
       "DEFAULT_STUN_SERVERS",
@@ -32,6 +29,7 @@ android {
     )
     buildConfigField("boolean", "TURN_ENABLED", "false")
     buildConfigField("boolean", "RELAY_ENABLED", "false")
+    buildConfigField("boolean", "SERVERLESS_MODE", "true")
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
@@ -70,9 +68,11 @@ android {
   compileOptions {
     sourceCompatibility = JavaVersion.VERSION_17
     targetCompatibility = JavaVersion.VERSION_17
-    isCoreLibraryDesugaringEnabled = true
   }
   packaging {
+    jniLibs {
+      useLegacyPackaging = true
+    }
     resources {
       excludes += setOf(
         "/META-INF/{AL2.0,LGPL2.1}",
@@ -102,20 +102,19 @@ secrets {
 
 googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }
 
-// Some unused dependencies are commented out below instead of being removed.
-// This makes it easy to add them back in the future if needed.
+// Lean serverless P2P dependencies (removed libsignal ~720MB, sqlcipher ~8MB, icons-extended ~35MB,
+// CameraX, Retrofit/Moshi/OkHttp).
 dependencies {
-  coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
   implementation(platform(libs.androidx.compose.bom))
   // implementation(platform(libs.firebase.bom))
   // implementation(libs.accompanist.permissions)
   implementation(libs.androidx.activity.compose)
-  implementation(libs.androidx.camera.camera2)
-  implementation(libs.androidx.camera.core)
-  implementation(libs.androidx.camera.lifecycle)
-  implementation(libs.androidx.camera.view)
+  // implementation(libs.androidx.camera.camera2)
+  // implementation(libs.androidx.camera.core)
+  // implementation(libs.androidx.camera.lifecycle)
+  // implementation(libs.androidx.camera.view)
   implementation(libs.androidx.compose.material.icons.core)
-  implementation(libs.androidx.compose.material.icons.extended)
+  // implementation(libs.androidx.compose.material.icons.extended)
   implementation(libs.androidx.compose.material3)
   implementation(libs.androidx.compose.ui)
   implementation(libs.androidx.compose.ui.graphics)
@@ -128,10 +127,10 @@ dependencies {
   implementation(libs.androidx.navigation.compose)
   implementation(libs.androidx.room.ktx)
   implementation(libs.androidx.room.runtime)
-  implementation(libs.androidx.sqlite)
+  // implementation(libs.androidx.sqlite)
   implementation(libs.androidx.work.runtime.ktx)
   implementation(libs.coil.compose)
-  implementation(libs.converter.moshi)
+  // implementation(libs.converter.moshi)
   // implementation(libs.firebase.ai)
   // implementation(libs.firebase.firestore)
   // implementation(libs.firebase.auth)
@@ -143,18 +142,13 @@ dependencies {
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.kotlinx.coroutines.core)
   implementation(libs.kotlinx.serialization.json)
-  implementation(libs.libsignal.android)
-  // Logging interceptor kept for explicit debug-safe metadata logging only (never logs bodies)
-  implementation(libs.logging.interceptor)
-  implementation(libs.moshi.kotlin)
-  implementation(libs.okhttp)
+  // implementation(libs.libsignal.android)
+  // implementation(libs.logging.interceptor)
+  // implementation(libs.moshi.kotlin)
+  // implementation(libs.okhttp)
   // implementation(libs.play.services.location)
-  implementation(libs.retrofit)
-  implementation(libs.sqlcipher.android) {
-    artifact {
-      type = "aar"
-    }
-  }
+  // implementation(libs.retrofit)
+  // implementation(libs.sqlcipher.android)
   implementation(libs.webrtc.sdk)
   implementation(libs.zxing.core)
   testImplementation(libs.androidx.compose.ui.test.junit4)
@@ -171,5 +165,4 @@ dependencies {
   debugImplementation(libs.androidx.compose.ui.test.manifest)
   debugImplementation(libs.androidx.compose.ui.tooling)
   "ksp"(libs.androidx.room.compiler)
-  "ksp"(libs.moshi.kotlin.codegen)
 }

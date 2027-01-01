@@ -10,15 +10,14 @@ data class UserIdentityEntity(
     @PrimaryKey val contactId: String,
     val displayName: String,
     val registrationId: Int,
-    /** Public IdentityKey serialized bytes (Base64). Safe for signaling directory. */
+    /** EC P-256 X.509 public identity key (Base64). Safe to share over QR/handshake. */
     val publicIdentityKeyB64: String,
-    /** Full IdentityKeyPair serialized bytes (Base64), additionally wrapped by Android Keystore AES-GCM. */
+    /** PKCS#8 private identity key wrapped by Android Keystore AES-256-GCM. */
     val wrappedIdentityKeyPairCtB64: String,
     val wrappedIdentityKeyPairIvB64: String,
     val keyFingerprintHex: String,
     val createdAt: Long,
-    val lastKeyRotationAt: Long,
-    val isRegisteredOnServer: Boolean = false
+    val lastKeyRotationAt: Long
 )
 
 @Entity(
@@ -30,6 +29,8 @@ data class ContactEntity(
     val displayName: String,
     val publicIdentityKeyB64: String? = null,
     val keyFingerprintHex: String? = null,
+    val peerHost: String? = null,
+    val peerPort: Int? = null,
     val addedAt: Long,
     val lastSeenAt: Long? = null,
     val isOnlinePresence: Boolean = false,
@@ -56,7 +57,6 @@ data class ContactRelationshipEntity(
     val status: String,
     val requestedAt: Long,
     val updatedAt: Long,
-    val syncedWithServer: Boolean = false,
     val note: String = ""
 )
 
@@ -85,52 +85,19 @@ data class VerificationRecordEntity(
     val previousIdentityKeyB64: String? = null
 )
 
-@Entity(
-    tableName = "cryptographic_sessions",
-    primaryKeys = ["addressName", "deviceId"]
-)
-data class CryptographicSessionEntity(
-    val addressName: String,
-    val deviceId: Int,
-    val serializedRecord: ByteArray,
-    val updatedAt: Long
-)
-
-@Entity(tableName = "signal_identity_keys")
-data class SignalIdentityKeyEntity(
-    @PrimaryKey val addressKey: String,
-    val publicKeyBytes: ByteArray,
-    val trustedAt: Long
-)
-
-@Entity(tableName = "signal_pre_keys")
-data class SignalPreKeyEntity(
-    @PrimaryKey val preKeyId: Int,
-    val serializedRecord: ByteArray,
-    val uploadedToServer: Boolean = false
-)
-
-@Entity(tableName = "signal_signed_pre_keys")
-data class SignalSignedPreKeyEntity(
-    @PrimaryKey val signedPreKeyId: Int,
-    val serializedRecord: ByteArray,
-    val createdAt: Long,
-    val uploadedToServer: Boolean = false
-)
-
-@Entity(tableName = "signal_kyber_pre_keys")
-data class SignalKyberPreKeyEntity(
-    @PrimaryKey val kyberPreKeyId: Int,
-    val serializedRecord: ByteArray,
-    val createdAt: Long,
-    val isLastResort: Boolean = false,
-    val used: Boolean = false
-)
-
-@Entity(tableName = "signal_sender_keys")
-data class SignalSenderKeyEntity(
-    @PrimaryKey val keyName: String,
-    val serializedRecord: ByteArray,
+@Entity(tableName = "e2ee_sessions")
+data class E2eeSessionEntity(
+    @PrimaryKey val contactId: String,
+    val sessionId: String,
+    val peerPublicKeyB64: String,
+    /** Send chain key wrapped with Android Keystore AES-256-GCM */
+    val wrappedSendChainCtB64: String,
+    val wrappedSendChainIvB64: String,
+    /** Receive chain key wrapped with Android Keystore AES-256-GCM */
+    val wrappedRecvChainCtB64: String,
+    val wrappedRecvChainIvB64: String,
+    val sendCounter: Int,
+    val recvCounter: Int,
     val updatedAt: Long
 )
 
@@ -150,11 +117,13 @@ data class ChatMessageEntity(
     @PrimaryKey val messageId: String,
     val contactId: String,
     val isOutgoing: Boolean,
+    /** Encrypted at rest via KeystoreVault ("enc1:...") */
     val body: String,
     /** TEXT, FILE_META */
     val messageType: String = "TEXT",
     val fileTransferId: String? = null,
     val replyToMessageId: String? = null,
+    /** Encrypted at rest via KeystoreVault ("enc1:...") */
     val replyToPreview: String? = null,
     /** PENDING, SENT, DELIVERED, READ, FAILED */
     val status: String,
@@ -179,6 +148,7 @@ data class ChatMessageEntity(
 data class PendingMessageEntity(
     @PrimaryKey val messageId: String,
     val contactId: String,
+    /** Encrypted at rest via KeystoreVault ("enc1:...") */
     val payloadJson: String,
     val attemptCount: Int = 0,
     val lastAttemptAt: Long = 0L,
@@ -204,7 +174,6 @@ data class FileTransferEntity(
     val expectedSha256Hex: String,
     val verifiedSha256Hex: String? = null,
     val localUriOrPath: String,
-    /** File key wrapped with Keystore AES-GCM for resume support */
     val wrappedFileKeyCtB64: String,
     val wrappedFileKeyIvB64: String,
     /** QUEUED, ACTIVE, PAUSED, INTERRUPTED, COMPLETED, FAILED, HASH_MISMATCH */
@@ -241,6 +210,7 @@ data class TransferChunkEntity(
 data class ConnectionStateEntity(
     @PrimaryKey val contactId: String,
     val phase: String,
+    val transport: String, // NONE, LAN, WEBRTC
     val iceGatheringState: String,
     val iceConnectionState: String,
     val dataChannelState: String,

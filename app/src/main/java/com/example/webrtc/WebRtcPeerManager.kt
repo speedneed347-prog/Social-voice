@@ -3,12 +3,15 @@ package com.example.webrtc
 import android.content.Context
 import com.example.BuildConfig
 import com.example.domain.ConnectionPhase
+import com.example.p2p.ServerlessInviteCodec
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withTimeoutOrNull
 import org.webrtc.DataChannel
 import org.webrtc.IceCandidate
 import org.webrtc.MediaConstraints
@@ -21,19 +24,13 @@ import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Genuine native WebRTC peer-to-peer manager (STUN only, zero TURN, zero relay fallback).
+ * 100% Serverless WebRTC DataChannel manager (STUN-only, ZERO signaling server, ZERO TURN/relay).
  *
- * Non-negotiable rules enforced here:
- * 1. ONLY STUN servers are configured (no TURN credentials, no relay URLs).
- * 2. DataChannel is reliable & ordered ("privatelink-e2ee").
- * 3. ConnectionPhase.P2P_CONNECTED is emitted ONLY when DataChannel.state() == DataChannel.State.OPEN.
- * 4. Duplicate peer connections for the same contact ID are prevented.
+ * Gathers all ICE candidates into a single compressed Invite/Answer code that users share
+ * directly (SMS/Copy/QR) to connect across different internet networks without any server.
  */
 class WebRtcPeerManager(
     private val context: Context,
-    private val onLocalOffer: (contactId: String, sdp: String) -> Unit,
-    private val onLocalAnswer: (contactId: String, sdp: String) -> Unit,
-    private val onLocalIceCandidate: (contactId: String, sdpMid: String?, sdpMLineIndex: Int, candidate: String) -> Unit,
     private val onPeerStateChanged: (contactId: String, snapshot: PeerConnectionSnapshot) -> Unit
 ) {
 
@@ -56,7 +53,7 @@ class WebRtcPeerManager(
     val stunServers: List<String> = BuildConfig.DEFAULT_STUN_SERVERS
         .split(",")
         .map { it.trim() }
-        .filter { it.startsWith("stun:") } // Strictly enforce STUN-only, strip any accidental turn: entries
+        .filter { it.startsWith("stun:") }
 
     private val _incomingMessages = MutableSharedFlow<IncomingDataMessage>(extraBufferCapacity = 256)
     val incomingMessages: SharedFlow<IncomingDataMessage> = _incomingMessages.asSharedFlow()
@@ -66,6 +63,8 @@ class WebRtcPeerManager(
 
     private val peerConnections = ConcurrentHashMap<String, PeerConnection>()
     private val dataChannels = ConcurrentHashMap<String, DataChannel>()
+    private val gatheringDeferreds = ConcurrentHashMap<String, CompletableDeferred<Unit>>()
+    private val keyAliasMap = ConcurrentHashMap<String, String>()
 
     @Volatile
     private var factory: PeerConnectionFactory? = null
@@ -84,137 +83,168 @@ class WebRtcPeerManager(
     }
 
     /**
-     * Initiates a direct P2P WebRTC connection by creating an ordered DataChannel and SDP offer.
-     * Prevents duplicate connections if already connecting or connected.
+     * Generates a complete serverless WebRTC Offer Invite code (with gathered STUN candidates).
      */
-    @Synchronized
-    fun createOffer(contactId: String, iceRestart: Boolean = false): Result<Unit> = runCatching {
-        val existingDc = dataChannels[contactId]
-        if (!iceRestart && existingDc != null && existingDc.state() == DataChannel.State.OPEN) {
-            return@runCatching
+    suspend fun createServerlessOfferInvite(
+        localContactId: String,
+        localDisplayName: String,
+        localPublicKeyB64: String,
+        pendingKey: String = PENDING_OFFER_KEY
+    ): Result<String> = runCatching {
+        closePeer(pendingKey)
+        val pc = createPeerConnection(pendingKey)
+        val gatherDone = CompletableDeferred<Unit>()
+        gatheringDeferreds[pendingKey] = gatherDone
+
+        val dcInit = DataChannel.Init().apply {
+            ordered = true
+            maxRetransmits = -1
+            negotiated = false
         }
+        val channel = pc.createDataChannel(DATA_CHANNEL_LABEL, dcInit)
+        channel?.let { attachDataChannelObserver(pendingKey, it) }
 
-        val pc = if (iceRestart && peerConnections.containsKey(contactId)) {
-            peerConnections.getValue(contactId)
-        } else {
-            closePeer(contactId)
-            createPeerConnection(contactId).also { created ->
-                val dcInit = DataChannel.Init().apply {
-                    ordered = true
-                    maxRetransmits = -1
-                    negotiated = false
-                }
-                val channel = created.createDataChannel(DATA_CHANNEL_LABEL, dcInit)
-                channel?.let { attachDataChannelObserver(contactId, it) }
-            }
-        }
-
-        updateSnapshot(
-            contactId,
-            phase = if (iceRestart) ConnectionPhase.RECONNECTING else ConnectionPhase.CONNECTING
-        )
-
-        val constraints = MediaConstraints().apply {
-            if (iceRestart) {
-                mandatory.add(MediaConstraints.KeyValuePair("IceRestart", "true"))
-            }
-        }
-
+        val offerCreated = CompletableDeferred<Result<SessionDescription>>()
         pc.createOffer(object : SimpleSdpObserver() {
             override fun onCreateSuccess(description: SessionDescription) {
-                pc.setLocalDescription(object : SimpleSdpObserver() {
-                    override fun onSetSuccess() {
-                        onLocalOffer(contactId, description.description)
-                    }
-
-                    override fun onSetFailure(error: String?) {
-                        updateSnapshot(
-                            contactId,
-                            phase = ConnectionPhase.DIRECT_CONNECTION_FAILED,
-                            lastError = "Failed to set local SDP offer: ${error ?: "unknown"}"
-                        )
-                    }
-                }, description)
+                offerCreated.complete(Result.success(description))
             }
 
             override fun onCreateFailure(error: String?) {
-                updateSnapshot(
-                    contactId,
-                    phase = ConnectionPhase.DIRECT_CONNECTION_FAILED,
-                    lastError = "Failed to create SDP offer: ${error ?: "unknown"}"
-                )
+                offerCreated.complete(Result.failure(IllegalStateException(error ?: "Offer failed")))
             }
-        }, constraints)
-    }
+        }, MediaConstraints())
 
-    @Synchronized
-    fun handleRemoteOffer(contactId: String, remoteSdp: String): Result<Unit> = runCatching {
-        val pc = peerConnections[contactId] ?: createPeerConnection(contactId)
-        val offer = SessionDescription(SessionDescription.Type.OFFER, remoteSdp)
-        updateSnapshot(contactId, phase = ConnectionPhase.CONNECTING)
-
-        pc.setRemoteDescription(object : SimpleSdpObserver() {
-            override fun onSetSuccess() {
-                pc.createAnswer(object : SimpleSdpObserver() {
-                    override fun onCreateSuccess(answer: SessionDescription) {
-                        pc.setLocalDescription(object : SimpleSdpObserver() {
-                            override fun onSetSuccess() {
-                                onLocalAnswer(contactId, answer.description)
-                            }
-
-                            override fun onSetFailure(error: String?) {
-                                updateSnapshot(
-                                    contactId,
-                                    phase = ConnectionPhase.DIRECT_CONNECTION_FAILED,
-                                    lastError = "Failed to set local SDP answer: ${error ?: "unknown"}"
-                                )
-                            }
-                        }, answer)
-                    }
-
-                    override fun onCreateFailure(error: String?) {
-                        updateSnapshot(
-                            contactId,
-                            phase = ConnectionPhase.DIRECT_CONNECTION_FAILED,
-                            lastError = "Failed to create SDP answer: ${error ?: "unknown"}"
-                        )
-                    }
-                }, MediaConstraints())
-            }
-
+        val offer = offerCreated.await().getOrThrow()
+        val setLocal = CompletableDeferred<Result<Unit>>()
+        pc.setLocalDescription(object : SimpleSdpObserver() {
+            override fun onSetSuccess() { setLocal.complete(Result.success(Unit)) }
             override fun onSetFailure(error: String?) {
-                updateSnapshot(
-                    contactId,
-                    phase = ConnectionPhase.DIRECT_CONNECTION_FAILED,
-                    lastError = "Failed to set remote SDP offer: ${error ?: "unknown"}"
-                )
+                setLocal.complete(Result.failure(IllegalStateException(error ?: "setLocal failed")))
             }
         }, offer)
+        setLocal.await().getOrThrow()
+
+        // Wait up to 6s for STUN candidate gathering to complete (non-trickle serverless invite)
+        withTimeoutOrNull(ICE_GATHER_TIMEOUT_MS) { gatherDone.await() }
+        val completeSdp = pc.localDescription?.description ?: offer.description
+        gatheringDeferreds.remove(pendingKey)
+
+        ServerlessInviteCodec.encodeOffer(
+            ServerlessInviteCodec.ServerlessInvite(
+                type = "offer",
+                contactId = localContactId,
+                displayName = localDisplayName,
+                publicKeyB64 = localPublicKeyB64,
+                sdp = completeSdp
+            )
+        )
     }
 
-    fun handleRemoteAnswer(contactId: String, remoteSdp: String): Result<Unit> = runCatching {
-        val pc = peerConnections[contactId]
-            ?: error("No active PeerConnection for $contactId")
-        val answer = SessionDescription(SessionDescription.Type.ANSWER, remoteSdp)
-        pc.setRemoteDescription(object : SimpleSdpObserver() {
+    /**
+     * Accepts a peer's Offer Invite code and produces a complete serverless Answer code.
+     */
+    suspend fun acceptServerlessOfferAndCreateAnswer(
+        offerCode: String,
+        localContactId: String,
+        localDisplayName: String,
+        localPublicKeyB64: String
+    ): Result<Pair<ServerlessInviteCodec.ServerlessInvite, String>> = runCatching {
+        val remoteInvite = ServerlessInviteCodec.decode(offerCode).getOrThrow()
+        require(remoteInvite.type == "offer") { "Paste an Offer invite code (PL-OFFER1:)" }
+        val peerId = remoteInvite.contactId
+
+        closePeer(peerId)
+        val pc = createPeerConnection(peerId)
+        val gatherDone = CompletableDeferred<Unit>()
+        gatheringDeferreds[peerId] = gatherDone
+        updateSnapshot(peerId, phase = ConnectionPhase.CONNECTING)
+
+        val setRemote = CompletableDeferred<Result<Unit>>()
+        pc.setRemoteDescription(
+            object : SimpleSdpObserver() {
+                override fun onSetSuccess() { setRemote.complete(Result.success(Unit)) }
+                override fun onSetFailure(error: String?) {
+                    setRemote.complete(Result.failure(IllegalStateException(error ?: "setRemote failed")))
+                }
+            },
+            SessionDescription(SessionDescription.Type.OFFER, remoteInvite.sdp)
+        )
+        setRemote.await().getOrThrow()
+
+        val answerCreated = CompletableDeferred<Result<SessionDescription>>()
+        pc.createAnswer(object : SimpleSdpObserver() {
+            override fun onCreateSuccess(description: SessionDescription) {
+                answerCreated.complete(Result.success(description))
+            }
+
+            override fun onCreateFailure(error: String?) {
+                answerCreated.complete(Result.failure(IllegalStateException(error ?: "Answer failed")))
+            }
+        }, MediaConstraints())
+
+        val answer = answerCreated.await().getOrThrow()
+        val setLocal = CompletableDeferred<Result<Unit>>()
+        pc.setLocalDescription(object : SimpleSdpObserver() {
+            override fun onSetSuccess() { setLocal.complete(Result.success(Unit)) }
             override fun onSetFailure(error: String?) {
-                updateSnapshot(
-                    contactId,
-                    phase = ConnectionPhase.DIRECT_CONNECTION_FAILED,
-                    lastError = "Failed to apply remote SDP answer: ${error ?: "unknown"}"
-                )
+                setLocal.complete(Result.failure(IllegalStateException(error ?: "setLocal failed")))
             }
         }, answer)
+        setLocal.await().getOrThrow()
+
+        withTimeoutOrNull(ICE_GATHER_TIMEOUT_MS) { gatherDone.await() }
+        val completeSdp = pc.localDescription?.description ?: answer.description
+        gatheringDeferreds.remove(peerId)
+
+        val answerCode = ServerlessInviteCodec.encodeAnswer(
+            ServerlessInviteCodec.ServerlessInvite(
+                type = "answer",
+                contactId = localContactId,
+                displayName = localDisplayName,
+                publicKeyB64 = localPublicKeyB64,
+                sdp = completeSdp
+            )
+        )
+        remoteInvite to answerCode
     }
 
-    fun addRemoteIceCandidate(
-        contactId: String,
-        sdpMid: String?,
-        sdpMLineIndex: Int,
-        candidate: String
-    ) {
-        val pc = peerConnections[contactId] ?: return
-        pc.addIceCandidate(IceCandidate(sdpMid, sdpMLineIndex, candidate))
+    /**
+     * Completes the offerer's side by applying the peer's Answer code and re-keying the
+     * PeerConnection/DataChannel from PENDING_OFFER_KEY to the peer's real 10-digit Contact ID.
+     */
+    suspend fun completeServerlessAnswer(
+        answerCode: String,
+        pendingKey: String = PENDING_OFFER_KEY
+    ): Result<ServerlessInviteCodec.ServerlessInvite> = runCatching {
+        val remoteInvite = ServerlessInviteCodec.decode(answerCode).getOrThrow()
+        require(remoteInvite.type == "answer") { "Paste an Answer code (PL-ANSWER1:)" }
+        val peerId = remoteInvite.contactId
+
+        val pc = peerConnections.remove(pendingKey)
+            ?: error("Generate an Offer Invite first before pasting an Answer code")
+        val dc = dataChannels.remove(pendingKey)
+        keyAliasMap[pendingKey] = peerId
+        peerConnections[peerId] = pc
+        if (dc != null) {
+            dataChannels[peerId] = dc
+            dc.unregisterObserver()
+            attachDataChannelObserver(peerId, dc)
+        }
+        updateSnapshot(peerId, phase = ConnectionPhase.CONNECTING)
+
+        val setRemote = CompletableDeferred<Result<Unit>>()
+        pc.setRemoteDescription(
+            object : SimpleSdpObserver() {
+                override fun onSetSuccess() { setRemote.complete(Result.success(Unit)) }
+                override fun onSetFailure(error: String?) {
+                    setRemote.complete(Result.failure(IllegalStateException(error ?: "setRemote Answer failed")))
+                }
+            },
+            SessionDescription(SessionDescription.Type.ANSWER, remoteInvite.sdp)
+        )
+        setRemote.await().getOrThrow()
+        remoteInvite
     }
 
     fun sendText(contactId: String, json: String): Boolean {
@@ -224,26 +254,12 @@ class WebRtcPeerManager(
         return channel.send(DataChannel.Buffer(buffer, false))
     }
 
-    fun sendBinary(contactId: String, bytes: ByteArray): Boolean {
-        val channel = dataChannels[contactId] ?: return false
-        if (channel.state() != DataChannel.State.OPEN) return false
-        val buffer = ByteBuffer.wrap(bytes)
-        return channel.send(DataChannel.Buffer(buffer, true))
-    }
-
     fun isDataChannelOpen(contactId: String): Boolean =
         dataChannels[contactId]?.state() == DataChannel.State.OPEN
 
-    fun restartIceForAllActivePeers() {
-        peerConnections.keys.toList().forEach { contactId ->
-            if (!isDataChannelOpen(contactId)) {
-                createOffer(contactId, iceRestart = true)
-            }
-        }
-    }
-
     @Synchronized
     fun closePeer(contactId: String) {
+        gatheringDeferreds.remove(contactId)?.cancel()
         dataChannels.remove(contactId)?.close()
         peerConnections.remove(contactId)?.dispose()
         updateSnapshot(
@@ -267,9 +283,7 @@ class WebRtcPeerManager(
         }
         val rtcConfig = PeerConnection.RTCConfiguration(iceServers).apply {
             sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
-            // Allow host/srflx direct P2P candidates ONLY (no TURN servers exist)
             iceTransportsType = PeerConnection.IceTransportsType.ALL
-            continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
         }
 
         val pc = checkNotNull(
@@ -278,10 +292,11 @@ class WebRtcPeerManager(
 
                 override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {
                     val stateName = state?.name ?: "UNKNOWN"
+                    val resolvedId = resolveContactId(contactId)
                     val phase = when (state) {
                         PeerConnection.IceConnectionState.CONNECTED,
                         PeerConnection.IceConnectionState.COMPLETED ->
-                            if (isDataChannelOpen(contactId)) ConnectionPhase.P2P_CONNECTED
+                            if (isDataChannelOpen(resolvedId)) ConnectionPhase.WEBRTC_CONNECTED
                             else ConnectionPhase.CONNECTING
                         PeerConnection.IceConnectionState.DISCONNECTED -> ConnectionPhase.RECONNECTING
                         PeerConnection.IceConnectionState.FAILED -> ConnectionPhase.DIRECT_CONNECTION_FAILED
@@ -290,34 +305,29 @@ class WebRtcPeerManager(
                         else -> ConnectionPhase.OFFLINE
                     }
                     val error = if (state == PeerConnection.IceConnectionState.FAILED) {
-                        "Direct P2P ICE negotiation failed (symmetric NAT / firewall). TURN relay is disabled by policy."
+                        "Direct P2P failed (symmetric NAT / firewall). No relay server is used."
                     } else null
-                    updateSnapshot(
-                        contactId,
-                        phase = phase,
-                        iceConnectionState = stateName,
-                        lastError = error
-                    )
+                    updateSnapshot(resolvedId, phase = phase, iceConnectionState = stateName, lastError = error)
                 }
 
                 override fun onIceConnectionReceivingChange(receiving: Boolean) = Unit
 
                 override fun onIceGatheringChange(state: PeerConnection.IceGatheringState?) {
-                    updateSnapshot(contactId, iceGatheringState = state?.name ?: "UNKNOWN")
+                    val resolvedId = resolveContactId(contactId)
+                    updateSnapshot(resolvedId, iceGatheringState = state?.name ?: "UNKNOWN")
+                    if (state == PeerConnection.IceGatheringState.COMPLETE) {
+                        gatheringDeferreds[contactId]?.complete(Unit)
+                        gatheringDeferreds[resolvedId]?.complete(Unit)
+                    }
                 }
 
-                override fun onIceCandidate(candidate: IceCandidate?) {
-                    candidate ?: return
-                    onLocalIceCandidate(contactId, candidate.sdpMid, candidate.sdpMLineIndex, candidate.sdp)
-                }
-
+                override fun onIceCandidate(candidate: IceCandidate?) = Unit
                 override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>?) = Unit
-
                 override fun onAddStream(stream: org.webrtc.MediaStream?) = Unit
                 override fun onRemoveStream(stream: org.webrtc.MediaStream?) = Unit
 
                 override fun onDataChannel(dataChannel: DataChannel?) {
-                    dataChannel?.let { attachDataChannelObserver(contactId, it) }
+                    dataChannel?.let { attachDataChannelObserver(resolveContactId(contactId), it) }
                 }
 
                 override fun onRenegotiationNeeded() = Unit
@@ -330,6 +340,10 @@ class WebRtcPeerManager(
         return pc
     }
 
+    private fun resolveContactId(initialKey: String): String {
+        return keyAliasMap[initialKey] ?: initialKey
+    }
+
     private fun attachDataChannelObserver(contactId: String, channel: DataChannel) {
         dataChannels[contactId] = channel
         channel.registerObserver(object : DataChannel.Observer {
@@ -339,7 +353,7 @@ class WebRtcPeerManager(
                 val dcState = channel.state()
                 val isOpen = dcState == DataChannel.State.OPEN
                 val phase = when (dcState) {
-                    DataChannel.State.OPEN -> ConnectionPhase.P2P_CONNECTED
+                    DataChannel.State.OPEN -> ConnectionPhase.WEBRTC_CONNECTED
                     DataChannel.State.CONNECTING -> ConnectionPhase.CONNECTING
                     DataChannel.State.CLOSING -> ConnectionPhase.RECONNECTING
                     DataChannel.State.CLOSED -> ConnectionPhase.OFFLINE
@@ -371,13 +385,14 @@ class WebRtcPeerManager(
         lastError: String? = null,
         lastConnectedAt: Long? = null
     ) {
+        if (contactId == PENDING_OFFER_KEY) return
         val prev = _peerSnapshots.value[contactId] ?: PeerConnectionSnapshot(contactId = contactId)
         val updated = prev.copy(
             phase = phase ?: prev.phase,
             iceGatheringState = iceGatheringState ?: prev.iceGatheringState,
             iceConnectionState = iceConnectionState ?: prev.iceConnectionState,
             dataChannelState = dataChannelState ?: prev.dataChannelState,
-            lastError = lastError ?: if (phase == ConnectionPhase.P2P_CONNECTED) null else prev.lastError,
+            lastError = lastError ?: if (phase == ConnectionPhase.WEBRTC_CONNECTED) null else prev.lastError,
             lastConnectedAt = lastConnectedAt ?: prev.lastConnectedAt
         )
         _peerSnapshots.value = _peerSnapshots.value + (contactId to updated)
@@ -393,5 +408,7 @@ class WebRtcPeerManager(
 
     companion object {
         const val DATA_CHANNEL_LABEL = "privatelink-e2ee"
+        const val PENDING_OFFER_KEY = "__pending_offer__"
+        private const val ICE_GATHER_TIMEOUT_MS = 6_000L
     }
 }

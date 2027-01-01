@@ -53,6 +53,9 @@ interface PrivateLinkDao {
     @Query("UPDATE contacts SET isOnlinePresence = :online, lastSeenAt = :seenAt WHERE contactId = :contactId")
     suspend fun updatePresence(contactId: String, online: Boolean, seenAt: Long)
 
+    @Query("UPDATE contacts SET peerHost = :host, peerPort = :port, lastSeenAt = :seenAt WHERE contactId = :contactId")
+    suspend fun updatePeerAddress(contactId: String, host: String, port: Int, seenAt: Long)
+
     @Query("UPDATE contacts SET unreadCount = 0 WHERE contactId = :contactId")
     suspend fun clearUnread(contactId: String)
 
@@ -100,79 +103,19 @@ interface PrivateLinkDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertVerification(record: VerificationRecordEntity)
 
-    // --- Signal Protocol Store Tables ---
-    @Query("SELECT * FROM cryptographic_sessions WHERE addressName = :name AND deviceId = :deviceId LIMIT 1")
-    suspend fun getSession(name: String, deviceId: Int): CryptographicSessionEntity?
-
-    @Query("SELECT * FROM cryptographic_sessions WHERE addressName = :name")
-    suspend fun getSessionsForName(name: String): List<CryptographicSessionEntity>
+    // --- E2EE Ratchet Sessions ---
+    @Query("SELECT * FROM e2ee_sessions WHERE contactId = :contactId LIMIT 1")
+    suspend fun getE2eeSession(contactId: String): E2eeSessionEntity?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsertSession(session: CryptographicSessionEntity)
+    suspend fun upsertE2eeSession(session: E2eeSessionEntity)
 
-    @Query("DELETE FROM cryptographic_sessions WHERE addressName = :name AND deviceId = :deviceId")
-    suspend fun deleteSession(name: String, deviceId: Int)
-
-    @Query("DELETE FROM cryptographic_sessions WHERE addressName = :name")
-    suspend fun deleteAllSessionsForName(name: String)
-
-    @Query("SELECT * FROM signal_identity_keys WHERE addressKey = :addressKey LIMIT 1")
-    suspend fun getSignalIdentityKey(addressKey: String): SignalIdentityKeyEntity?
-
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsertSignalIdentityKey(entity: SignalIdentityKeyEntity)
-
-    @Query("SELECT * FROM signal_pre_keys WHERE preKeyId = :preKeyId LIMIT 1")
-    suspend fun getPreKey(preKeyId: Int): SignalPreKeyEntity?
-
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertPreKeys(keys: List<SignalPreKeyEntity>)
-
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsertPreKey(key: SignalPreKeyEntity)
-
-    @Query("DELETE FROM signal_pre_keys WHERE preKeyId = :preKeyId")
-    suspend fun deletePreKey(preKeyId: Int)
-
-    @Query("SELECT COUNT(*) FROM signal_pre_keys")
-    suspend fun countPreKeys(): Int
-
-    @Query("SELECT * FROM signal_signed_pre_keys WHERE signedPreKeyId = :id LIMIT 1")
-    suspend fun getSignedPreKey(id: Int): SignalSignedPreKeyEntity?
-
-    @Query("SELECT * FROM signal_signed_pre_keys ORDER BY createdAt DESC")
-    suspend fun getAllSignedPreKeys(): List<SignalSignedPreKeyEntity>
-
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsertSignedPreKey(entity: SignalSignedPreKeyEntity)
-
-    @Query("DELETE FROM signal_signed_pre_keys WHERE signedPreKeyId = :id")
-    suspend fun deleteSignedPreKey(id: Int)
-
-    @Query("SELECT * FROM signal_kyber_pre_keys WHERE kyberPreKeyId = :id LIMIT 1")
-    suspend fun getKyberPreKey(id: Int): SignalKyberPreKeyEntity?
-
-    @Query("SELECT * FROM signal_kyber_pre_keys ORDER BY createdAt DESC")
-    suspend fun getAllKyberPreKeys(): List<SignalKyberPreKeyEntity>
-
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsertKyberPreKey(entity: SignalKyberPreKeyEntity)
-
-    @Query("UPDATE signal_kyber_pre_keys SET used = 1 WHERE kyberPreKeyId = :id AND isLastResort = 0")
-    suspend fun markKyberPreKeyUsed(id: Int)
-
-    @Query("SELECT * FROM signal_sender_keys WHERE keyName = :keyName LIMIT 1")
-    suspend fun getSenderKey(keyName: String): SignalSenderKeyEntity?
-
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsertSenderKey(entity: SignalSenderKeyEntity)
+    @Query("DELETE FROM e2ee_sessions WHERE contactId = :contactId")
+    suspend fun deleteE2eeSession(contactId: String)
 
     // --- Chat Messages ---
     @Query("SELECT * FROM chat_messages WHERE contactId = :contactId ORDER BY timestamp ASC")
     fun observeMessages(contactId: String): Flow<List<ChatMessageEntity>>
-
-    @Query("SELECT * FROM chat_messages WHERE contactId = :contactId AND body LIKE '%' || :query || '%' ORDER BY timestamp ASC")
-    fun searchMessages(contactId: String, query: String): Flow<List<ChatMessageEntity>>
 
     @Query("SELECT * FROM chat_messages WHERE messageId = :messageId LIMIT 1")
     suspend fun getMessage(messageId: String): ChatMessageEntity?
@@ -183,7 +126,7 @@ interface PrivateLinkDao {
     @Query("UPDATE chat_messages SET status = :status WHERE messageId = :messageId")
     suspend fun updateMessageStatus(messageId: String, status: String)
 
-    @Query("UPDATE chat_messages SET status = 'DELIVERED', deliveredAt = :deliveredAt WHERE messageId = :messageId")
+    @Query("UPDATE chat_messages SET status = 'DELIVERED', deliveredAt = :deliveredAt WHERE messageId = :messageId AND status != 'READ'")
     suspend fun markMessageDelivered(messageId: String, deliveredAt: Long)
 
     @Query("UPDATE chat_messages SET status = 'READ', readAt = :readAt WHERE messageId = :messageId")
@@ -261,8 +204,7 @@ interface PrivateLinkDao {
                 contactId = contactId,
                 status = "APPROVED",
                 requestedAt = existing?.requestedAt ?: now,
-                updatedAt = now,
-                syncedWithServer = false
+                updatedAt = now
             )
         )
     }
@@ -282,8 +224,7 @@ interface PrivateLinkDao {
                 contactId = contactId,
                 status = "BLOCKED",
                 requestedAt = now,
-                updatedAt = now,
-                syncedWithServer = false
+                updatedAt = now
             )
         )
     }

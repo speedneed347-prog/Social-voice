@@ -5,14 +5,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.ChatBubbleOutline
-import androidx.compose.material.icons.outlined.FolderShared
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.outlined.Person
-import androidx.compose.material.icons.outlined.Troubleshoot
-import androidx.compose.material.icons.rounded.ChatBubble
-import androidx.compose.material.icons.rounded.FolderShared
-import androidx.compose.material.icons.rounded.Person
-import androidx.compose.material.icons.rounded.Troubleshoot
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -38,12 +32,14 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
+import com.example.ui.components.AppIcons
 import com.example.ui.navigation.AddContactRoute
 import com.example.ui.navigation.BlockedContactsRoute
 import com.example.ui.navigation.ChatRoute
 import com.example.ui.navigation.ContactVerificationRoute
 import com.example.ui.navigation.CreateContactIdRoute
 import com.example.ui.navigation.DiagnosticsRoute
+import com.example.ui.navigation.DiscoverRoute
 import com.example.ui.navigation.FileTransfersRoute
 import com.example.ui.navigation.HomeRoute
 import com.example.ui.navigation.MyContactIdRoute
@@ -58,6 +54,7 @@ import com.example.ui.screens.ChatScreen
 import com.example.ui.screens.ConnectionDiagnosticsScreen
 import com.example.ui.screens.ContactVerificationScreen
 import com.example.ui.screens.CreateContactIdScreen
+import com.example.ui.screens.DiscoverPeersScreen
 import com.example.ui.screens.FileTransferScreen
 import com.example.ui.screens.HomeChatListScreen
 import com.example.ui.screens.IncomingRequestsScreen
@@ -89,14 +86,16 @@ fun PrivateLinkNavHost(viewModel: MainViewModel) {
     val blockedContacts by viewModel.blockedContacts.collectAsStateWithLifecycle()
     val fileTransfers by viewModel.fileTransfers.collectAsStateWithLifecycle()
     val connectionStates by viewModel.connectionStates.collectAsStateWithLifecycle()
+    val discoveredLanPeers by viewModel.discoveredLanPeers.collectAsStateWithLifecycle()
+    val typingPeers by viewModel.typingPeers.collectAsStateWithLifecycle()
     val diagnostics by viewModel.diagnostics.collectAsStateWithLifecycle()
-    val protocolConfig by viewModel.protocolConfig.collectAsStateWithLifecycle()
     val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
     val backgroundMode by viewModel.backgroundMode.collectAsStateWithLifecycle()
     val warnOnKeyChange by viewModel.warnOnKeyChange.collectAsStateWithLifecycle()
     val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
     val statusMessage by viewModel.statusMessage.collectAsStateWithLifecycle()
-    val exportedBackupJson by viewModel.exportedBackupJson.collectAsStateWithLifecycle()
+    val offerCode by viewModel.generatedOfferCode.collectAsStateWithLifecycle()
+    val answerCode by viewModel.generatedAnswerCode.collectAsStateWithLifecycle()
 
     LaunchedEffect(statusMessage) {
         statusMessage?.let { msg ->
@@ -110,17 +109,17 @@ fun PrivateLinkNavHost(viewModel: MainViewModel) {
 
     val topLevelTabs = remember {
         listOf(
-            TopLevelTab("Chats", Icons.Rounded.ChatBubble, Icons.Outlined.ChatBubbleOutline, HomeRoute, "nav_chats"),
-            TopLevelTab("Transfers", Icons.Rounded.FolderShared, Icons.Outlined.FolderShared, FileTransfersRoute, "nav_transfers"),
-            TopLevelTab("Status", Icons.Rounded.Troubleshoot, Icons.Outlined.Troubleshoot, DiagnosticsRoute, "nav_diagnostics"),
-            TopLevelTab("Profile", Icons.Rounded.Person, Icons.Outlined.Person, ProfileRoute, "nav_profile")
+            TopLevelTab("Chats", AppIcons.Chat, AppIcons.Chat, HomeRoute, "nav_chats"),
+            TopLevelTab("Discover", AppIcons.WifiRadar, AppIcons.WifiRadar, DiscoverRoute, "nav_discover"),
+            TopLevelTab("Files", AppIcons.Folder, AppIcons.Folder, FileTransfersRoute, "nav_transfers"),
+            TopLevelTab("Profile", Icons.Filled.Person, Icons.Outlined.Person, ProfileRoute, "nav_profile")
         )
     }
 
     val showChrome = currentDest != null && (
         currentDest.hasRoute<HomeRoute>() ||
+            currentDest.hasRoute<DiscoverRoute>() ||
             currentDest.hasRoute<FileTransfersRoute>() ||
-            currentDest.hasRoute<DiagnosticsRoute>() ||
             currentDest.hasRoute<ProfileRoute>()
         )
 
@@ -135,8 +134,8 @@ fun PrivateLinkNavHost(viewModel: MainViewModel) {
                         topLevelTabs.forEach { tab ->
                             val selected = when (tab.route) {
                                 HomeRoute -> currentDest?.hasRoute<HomeRoute>() == true
+                                DiscoverRoute -> currentDest?.hasRoute<DiscoverRoute>() == true
                                 FileTransfersRoute -> currentDest?.hasRoute<FileTransfersRoute>() == true
-                                DiagnosticsRoute -> currentDest?.hasRoute<DiagnosticsRoute>() == true
                                 ProfileRoute -> currentDest?.hasRoute<ProfileRoute>() == true
                                 else -> false
                             }
@@ -173,8 +172,8 @@ fun PrivateLinkNavHost(viewModel: MainViewModel) {
                         topLevelTabs.forEach { tab ->
                             val selected = when (tab.route) {
                                 HomeRoute -> currentDest?.hasRoute<HomeRoute>() == true
+                                DiscoverRoute -> currentDest?.hasRoute<DiscoverRoute>() == true
                                 FileTransfersRoute -> currentDest?.hasRoute<FileTransfersRoute>() == true
-                                DiagnosticsRoute -> currentDest?.hasRoute<DiagnosticsRoute>() == true
                                 ProfileRoute -> currentDest?.hasRoute<ProfileRoute>() == true
                                 else -> false
                             }
@@ -245,13 +244,49 @@ fun PrivateLinkNavHost(viewModel: MainViewModel) {
                         HomeChatListScreen(
                             contacts = approvedContacts,
                             connectionStates = connectionStates,
+                            typingPeers = typingPeers,
                             diagnostics = diagnostics,
                             incomingRequestCount = incomingRequests.size,
                             onOpenChat = { id -> navController.navigate(ChatRoute(id)) },
+                            onOpenDiscover = { navController.navigate(DiscoverRoute) },
                             onAddContact = { navController.navigate(AddContactRoute) },
                             onOpenRequests = { navController.navigate(RequestsRoute) },
-                            onOpenDiagnostics = { navController.navigate(DiagnosticsRoute) },
                             onOpenMyId = { navController.navigate(MyContactIdRoute) }
+                        )
+                    }
+
+                    composable<DiscoverRoute> {
+                        DiscoverPeersScreen(
+                            diagnostics = diagnostics,
+                            discoveredPeers = discoveredLanPeers,
+                            isBusy = isBusy,
+                            generatedOfferCode = offerCode,
+                            generatedAnswerCode = answerCode,
+                            onRestartScan = viewModel::restartLanScan,
+                            onConnectLanPeer = { peer ->
+                                viewModel.connectToLanPeer(peer) { cid ->
+                                    navController.navigate(ChatRoute(cid))
+                                }
+                            },
+                            onConnectManual = viewModel::connectManualHostPort,
+                            onGenerateOffer = viewModel::generateInternetOfferInvite,
+                            onAcceptOffer = { code ->
+                                viewModel.acceptInternetOffer(code) { _ -> }
+                            },
+                            onApplyAnswer = { code ->
+                                viewModel.applyInternetAnswer(code) { cid ->
+                                    navController.navigate(ChatRoute(cid))
+                                }
+                            },
+                            onToast = viewModel::showMessage
+                        )
+                    }
+
+                    composable<FileTransfersRoute> {
+                        FileTransferScreen(
+                            transfers = fileTransfers,
+                            onPause = viewModel::pauseTransfer,
+                            onResume = viewModel::resumeTransfer
                         )
                     }
 
@@ -270,6 +305,7 @@ fun PrivateLinkNavHost(viewModel: MainViewModel) {
                     composable<MyContactIdRoute> {
                         MyContactIdScreen(
                             identity = identity,
+                            diagnostics = diagnostics,
                             onBack = { navController.popBackStack() },
                             onCopied = viewModel::showMessage
                         )
@@ -278,13 +314,14 @@ fun PrivateLinkNavHost(viewModel: MainViewModel) {
                     composable<AddContactRoute> {
                         AddContactScreen(
                             isBusy = isBusy,
-                            onAddAndOpenChat = { id, name, fp ->
-                                viewModel.addContact(id, name, fp) { contactId ->
-                                    navController.navigate(ChatRoute(contactId)) {
+                            onAddContact = { id, name ->
+                                viewModel.addContact(id, name) { cid ->
+                                    navController.navigate(ChatRoute(cid)) {
                                         popUpTo(AddContactRoute) { inclusive = true }
                                     }
                                 }
                             },
+                            onOpenDiscover = { navController.navigate(DiscoverRoute) },
                             onBack = { navController.popBackStack() }
                         )
                     }
@@ -294,9 +331,9 @@ fun PrivateLinkNavHost(viewModel: MainViewModel) {
                             incoming = incomingRequests,
                             outgoing = outgoingRequests,
                             allContacts = allContacts,
-                            onAccept = { viewModel.respondToRequest(it, true) },
-                            onDecline = { viewModel.respondToRequest(it, false) },
-                            onBlock = { viewModel.blockContact(it) },
+                            onAccept = viewModel::approveRequest,
+                            onDecline = viewModel::declineRequest,
+                            onBlock = viewModel::blockContact,
                             onOpenChat = { id -> navController.navigate(ChatRoute(id)) },
                             onBack = { navController.popBackStack() }
                         )
@@ -313,39 +350,36 @@ fun PrivateLinkNavHost(viewModel: MainViewModel) {
                     composable<ChatRoute> { entry ->
                         val route = entry.toRoute<ChatRoute>()
                         val contact by viewModel.observeContact(route.contactId).collectAsStateWithLifecycle(null)
-                        val rel by viewModel.observeRelationship(route.contactId).collectAsStateWithLifecycle(null)
                         val conn by viewModel.observeConnectionState(route.contactId).collectAsStateWithLifecycle(null)
                         val verif by viewModel.observeVerification(route.contactId).collectAsStateWithLifecycle(null)
                         val messages by viewModel.observeMessages(route.contactId).collectAsStateWithLifecycle(emptyList())
+                        val isPeerTyping = typingPeers.contains(route.contactId)
 
                         DisposableEffect(route.contactId) {
-                            viewModel.setActiveChatContact(route.contactId)
-                            onDispose { viewModel.setActiveChatContact(null) }
+                            viewModel.setActiveChatPeer(route.contactId)
+                            onDispose { viewModel.setActiveChatPeer(null) }
                         }
 
                         ChatScreen(
-                            contact = contact,
                             contactId = route.contactId,
-                            relationship = rel,
+                            contact = contact,
                             connectionState = conn,
                             verification = verif,
                             messages = messages,
+                            isPeerTyping = isPeerTyping,
                             onBack = { navController.popBackStack() },
-                            onSendRequestToChat = { viewModel.sendChatRequest(route.contactId) },
-                            onAcceptRequest = { viewModel.respondToRequest(route.contactId, true) },
-                            onDeclineRequest = { viewModel.respondToRequest(route.contactId, false) },
+                            onSendMessage = { text, replyId, replyPreview ->
+                                viewModel.sendMessage(route.contactId, text, replyId, replyPreview)
+                            },
+                            onTypingChanged = { typing -> viewModel.sendTyping(route.contactId, typing) },
+                            onDeleteMessage = viewModel::deleteMessage,
+                            onAttachFile = { uri -> viewModel.queueFileTransfer(route.contactId, uri) },
+                            onOpenVerification = { navController.navigate(ContactVerificationRoute(route.contactId)) },
+                            onOpenDiscover = { navController.navigate(DiscoverRoute) },
                             onBlockContact = {
                                 viewModel.blockContact(route.contactId)
                                 navController.popBackStack()
                             },
-                            onOpenVerification = { navController.navigate(ContactVerificationRoute(route.contactId)) },
-                            onRetryP2p = { viewModel.initiateP2p(route.contactId) },
-                            onSendMessage = { body, replyId, replyPreview ->
-                                viewModel.sendMessage(route.contactId, body, replyId, replyPreview)
-                            },
-                            onRetryMessage = viewModel::retryMessage,
-                            onDeleteMessage = viewModel::deleteMessage,
-                            onAttachFile = { uri -> viewModel.queueFileTransfer(route.contactId, uri) },
                             onToast = viewModel::showMessage
                         )
                     }
@@ -354,33 +388,18 @@ fun PrivateLinkNavHost(viewModel: MainViewModel) {
                         val route = entry.toRoute<ContactVerificationRoute>()
                         val contact by viewModel.observeContact(route.contactId).collectAsStateWithLifecycle(null)
                         val verif by viewModel.observeVerification(route.contactId).collectAsStateWithLifecycle(null)
-                        val formatted = verif?.safetyNumber?.let { viewModel.formatSafetyNumber(it) } ?: ""
-
                         ContactVerificationScreen(
                             contact = contact,
                             verification = verif,
-                            formattedSafetyNumber = formatted,
-                            onSetVerified = { viewModel.setContactVerified(route.contactId, it) },
+                            onVerify = { viewModel.markVerified(route.contactId) },
                             onBack = { navController.popBackStack() }
-                        )
-                    }
-
-                    composable<FileTransfersRoute> {
-                        FileTransferScreen(
-                            transfers = fileTransfers,
-                            onPause = viewModel::pauseTransfer,
-                            onResume = viewModel::resumeTransfer
                         )
                     }
 
                     composable<DiagnosticsRoute> {
                         ConnectionDiagnosticsScreen(
                             diagnostics = diagnostics,
-                            protocolConfig = protocolConfig,
-                            isBusy = isBusy,
-                            onCheckHealth = viewModel::checkServerHealth,
-                            onReconnect = viewModel::reconnectSignaling,
-                            onSaveProtocolConfig = viewModel::saveProtocolConfig,
+                            onRestartScan = viewModel::restartLanScan,
                             onBack = { navController.popBackStack() }
                         )
                     }
@@ -390,22 +409,18 @@ fun PrivateLinkNavHost(viewModel: MainViewModel) {
                             themeMode = themeMode,
                             backgroundMode = backgroundMode,
                             warnOnKeyChange = warnOnKeyChange,
-                            exportedBackupJson = exportedBackupJson,
                             onSetThemeMode = viewModel::setThemeMode,
                             onSetBackgroundMode = viewModel::setBackgroundMode,
                             onSetWarnOnKeyChange = viewModel::setWarnOnKeyChange,
-                            onRotatePreKeys = viewModel::rotatePreKeys,
-                            onExportBackup = viewModel::exportBackup,
-                            onClearBackupPreview = viewModel::clearExportedBackup,
-                            onWipeLocalData = {
-                                viewModel.wipeAllData {
+                            onRotateIdentityKey = viewModel::rotateIdentityKey,
+                            onDeleteAllData = {
+                                viewModel.deleteAllData {
                                     navController.navigate(RegistrationRoute) {
                                         popUpTo(0) { inclusive = true }
                                     }
                                 }
                             },
-                            onBack = { navController.popBackStack() },
-                            onToast = viewModel::showMessage
+                            onBack = { navController.popBackStack() }
                         )
                     }
                 }

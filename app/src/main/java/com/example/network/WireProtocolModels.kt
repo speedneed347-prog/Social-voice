@@ -3,24 +3,37 @@ package com.example.network
 import kotlinx.serialization.Serializable
 
 /**
- * Outer wire envelope transmitted EXCLUSIVELY over a direct peer-to-peer WebRTC DataChannel.
- * Never transmitted through the Render signaling server.
- * All sensitive content inside [ciphertextB64] is encrypted with Signal Protocol Double Ratchet
- * (or per-file AES-256-GCM key exchanged inside a Signal-encrypted FILE_META frame).
+ * Outer wire envelope transmitted EXCLUSIVELY directly peer-to-peer
+ * over either:
+ *  - Local Wi-Fi / Hotspot TCP socket discovered via NSD mDNS (_privatelink._tcp.)
+ *  - WebRTC DataChannel established via serverless Offer/Answer invite codes (STUN-only)
+ *
+ * ZERO servers ever receive any of these frames.
  */
 @Serializable
 data class P2pWireEnvelope(
     val messageId: String,
-    val type: String, // CHAT, ACK_DELIVERED, ACK_READ, FILE_META, FILE_CHUNK, FILE_ACK, FILE_RESUME_REQ
+    val type: String, // HANDSHAKE, CHAT_REQUEST, CHAT_RESPONSE, TYPING, CHAT, ACK_DELIVERED, ACK_READ, FILE_META, FILE_CHUNK
     val senderId: String,
     val timestamp: Long,
-    val signalType: Int = 0,
+    val ratchetIndex: Int = 0,
+    val ivB64: String = "",
     val ciphertextB64: String = "",
+    // Handshake fields (signed with sender's ECDSA identity key)
+    val displayName: String? = null,
+    val publicIdentityKeyB64: String? = null,
+    val ephemeralPublicKeyB64: String? = null,
+    val signatureB64: String? = null,
+    val listenPort: Int? = null,
+    // Control / Ack fields
+    val approved: Boolean? = null,
+    val isTyping: Boolean? = null,
+    val referenceMessageId: String? = null,
+    // File chunk fields
     val transferId: String? = null,
     val chunkIndex: Int? = null,
     val chunkIvB64: String? = null,
-    val chunkSha256Hex: String? = null,
-    val referenceMessageId: String? = null
+    val chunkSha256Hex: String? = null
 )
 
 @Serializable

@@ -4,14 +4,14 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -20,31 +20,22 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.Badge
-import androidx.compose.material.icons.rounded.Block
-import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.FolderShared
-import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.PersonAdd
-import androidx.compose.material.icons.rounded.QrCode2
-import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material.icons.rounded.Share
-import androidx.compose.material.icons.rounded.Troubleshoot
-import androidx.compose.material3.Badge
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -54,7 +45,6 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -65,27 +55,25 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import coil.compose.AsyncImage
 import com.example.R
 import com.example.data.local.ConnectionStateEntity
 import com.example.data.local.ContactEntity
 import com.example.data.local.UserIdentityEntity
 import com.example.domain.ConnectionPhase
 import com.example.domain.DiagnosticsSnapshot
-import com.example.security.ContactIdGenerator
 import com.example.security.QrCodeUtils
+import com.example.ui.components.AppIcons
 import com.example.ui.components.ConnectionPhaseBadge
 import com.example.ui.components.ContactAvatar
-import com.example.ui.components.HonestInfoBanner
 import com.example.ui.components.MonoContactIdText
 import com.example.ui.components.QrCodeImage
-import com.example.ui.components.SectionHeader
+import com.example.ui.theme.JetBrainsMonoFontFamily
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -95,16 +83,18 @@ import java.util.Locale
 fun HomeChatListScreen(
     contacts: List<ContactEntity>,
     connectionStates: List<ConnectionStateEntity>,
+    typingPeers: Set<String>,
     diagnostics: DiagnosticsSnapshot,
     incomingRequestCount: Int,
     onOpenChat: (String) -> Unit,
+    onOpenDiscover: () -> Unit,
     onAddContact: () -> Unit,
     onOpenRequests: () -> Unit,
-    onOpenDiagnostics: () -> Unit,
     onOpenMyId: () -> Unit
 ) {
     var searchQuery by remember { mutableStateOf("") }
-    val stateMap = remember(connectionStates) { connectionStates.associateBy { it.contactId } }
+    var searchVisible by remember { mutableStateOf(false) }
+    val connMap = remember(connectionStates) { connectionStates.associateBy { it.contactId } }
     val filtered = remember(contacts, searchQuery) {
         if (searchQuery.isBlank()) contacts
         else contacts.filter {
@@ -113,20 +103,20 @@ fun HomeChatListScreen(
         }
     }
 
-    val previewPainter = if (LocalInspectionMode.current) {
-        painterResource(R.drawable.img_empty_chats_1798740883426)
-    } else null
-
     Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
                 title = {
                     Column {
-                        Text("PrivateLink", style = MaterialTheme.typography.headlineSmall)
+                        Text("PrivateLink", fontWeight = FontWeight.Bold)
                         Text(
-                            text = "Direct P2P · No Relay",
+                            text = when {
+                                diagnostics.connectedLanCount + diagnostics.connectedWebRtcCount > 0 ->
+                                    "${diagnostics.connectedLanCount + diagnostics.connectedWebRtcCount} connected directly · Zero server"
+                                diagnostics.discoveredLanCount > 0 ->
+                                    "${diagnostics.discoveredLanCount} nearby on Wi-Fi"
+                                else -> "Serverless P2P · E2EE"
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary
                         )
@@ -134,23 +124,16 @@ fun HomeChatListScreen(
                 },
                 actions = {
                     IconButton(
-                        onClick = onOpenRequests,
-                        modifier = Modifier.testTag("open_requests_button")
+                        onClick = { searchVisible = !searchVisible },
+                        modifier = Modifier.testTag("toggle_search_button")
                     ) {
-                        Box {
-                            Icon(Icons.Rounded.PersonAdd, contentDescription = "Incoming requests")
-                            if (incomingRequestCount > 0) {
-                                Badge(modifier = Modifier.align(Alignment.TopEnd)) {
-                                    Text(incomingRequestCount.toString())
-                                }
-                            }
-                        }
+                        Icon(Icons.Filled.Search, contentDescription = "Search chats")
                     }
                     IconButton(
                         onClick = onOpenMyId,
-                        modifier = Modifier.testTag("open_my_id_button")
+                        modifier = Modifier.testTag("open_my_qr_button")
                     ) {
-                        Icon(Icons.Rounded.QrCode2, contentDescription = "My Contact ID")
+                        Icon(AppIcons.QrCode, contentDescription = "My Contact ID QR")
                     }
                 }
             )
@@ -160,140 +143,124 @@ fun HomeChatListScreen(
                 onClick = onAddContact,
                 containerColor = MaterialTheme.colorScheme.primary,
                 contentColor = MaterialTheme.colorScheme.onPrimary,
-                modifier = Modifier.testTag("fab_add_contact")
+                modifier = Modifier.testTag("fab_new_chat")
             ) {
-                Icon(Icons.Rounded.Add, contentDescription = "Add Contact")
+                Icon(Icons.Filled.Add, contentDescription = "New Chat")
             }
         }
     ) { padding ->
-        LazyColumn(
+        Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(padding),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .padding(padding)
         ) {
-            item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    ConnectionPhaseBadge(phase = diagnostics.p2pPhase)
-                    Surface(
-                        onClick = onOpenDiagnostics,
-                        color = MaterialTheme.colorScheme.surfaceContainer,
-                        shape = CircleShape,
-                        modifier = Modifier.testTag("diagnostics_chip_button")
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Icon(
-                                Icons.Rounded.Troubleshoot,
-                                contentDescription = "Diagnostics",
-                                tint = MaterialTheme.colorScheme.secondary,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Text(
-                                "Diagnostics",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                        }
-                    }
-                }
+            if (searchVisible) {
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    placeholder = { Text("Search name or 10-digit ID") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp)
+                        .testTag("chat_list_search_input")
+                )
             }
 
-            if (!diagnostics.isProtocolConfigured) {
-                item {
-                    HonestInfoBanner(
-                        title = "Signaling Server Protocol Needed",
-                        body = "PrivateLink never invents server endpoints. Enter your Render server's exact WSS & HTTP routes in Connection Diagnostics to connect peers.",
-                        action = {
-                            OutlinedButton(
-                                onClick = onOpenDiagnostics,
-                                modifier = Modifier.testTag("banner_configure_server_button")
-                            ) {
-                                Text("Configure Server Protocol")
-                            }
-                        }
+            // Compact live P2P status bar
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onOpenDiscover)
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                ConnectionPhaseBadge(diagnostics.p2pPhase)
+                if (incomingRequestCount > 0) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.tertiaryContainer,
+                        shape = RoundedCornerShape(50),
+                        modifier = Modifier.clickable(onClick = onOpenRequests)
+                    ) {
+                        Text(
+                            text = "$incomingRequestCount Request${if (incomingRequestCount > 1) "s" else ""}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.tertiary,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                        )
+                    }
+                } else {
+                    Text(
+                        text = if (diagnostics.discoveredLanCount > 0) "Tap to connect" else "Discover →",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary
                     )
                 }
             }
 
-            item {
-                OutlinedTextField(
-                    value = searchQuery,
-                    onValueChange = { searchQuery = it },
-                    placeholder = { Text("Search approved contacts or 10-digit ID") },
-                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
-                    singleLine = true,
-                    shape = MaterialTheme.shapes.medium,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("home_search_input")
-                )
-            }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
             if (filtered.isEmpty()) {
-                item {
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-                        shape = MaterialTheme.shapes.large,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(28.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Image(
+                            painter = painterResource(id = R.drawable.img_empty_chats_1798740883426),
+                            contentDescription = "No direct chats yet",
+                            contentScale = ContentScale.Crop,
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(20.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                                .size(160.dp)
+                                .clip(RoundedCornerShape(24.dp))
+                        )
+                        Spacer(modifier = Modifier.height(16.dp))
+                        Text(
+                            "No serverless chats yet",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            "Open Discover to auto-connect on the same Wi-Fi, or exchange a serverless P2P Invite code over the internet.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(modifier = Modifier.height(16.dp))
+                        Button(
+                            onClick = onOpenDiscover,
+                            modifier = Modifier.testTag("empty_discover_button")
                         ) {
-                            AsyncImage(
-                                model = R.drawable.img_empty_chats_1798740883426,
-                                contentDescription = "No approved chats yet",
-                                placeholder = previewPainter,
-                                error = previewPainter,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier
-                                    .fillMaxWidth(0.75f)
-                                    .aspectRatio(4f / 3f)
-                                    .clip(MaterialTheme.shapes.medium)
-                            )
-                            Text(
-                                text = "No approved contacts yet",
-                                style = MaterialTheme.typography.titleMedium
-                            )
-                            Text(
-                                text = "Add a peer using their 10-digit Contact ID or QR code, then tap REQUEST TO CHAT.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Button(
-                                onClick = onAddContact,
-                                modifier = Modifier.testTag("empty_add_contact_button")
-                            ) {
-                                Icon(Icons.Rounded.PersonAdd, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text("Add Contact")
-                            }
+                            Icon(AppIcons.WifiRadar, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Discover Nearby Peers")
                         }
                     }
                 }
             } else {
-                item { SectionHeader("Approved Contacts (${filtered.size})") }
-                items(filtered, key = { it.contactId }) { contact ->
-                    val conn = stateMap[contact.contactId]
-                    val phase = ConnectionPhase.entries.firstOrNull { it.name == conn?.phase }
-                        ?: ConnectionPhase.OFFLINE
-                    ContactChatRow(
-                        contact = contact,
-                        phase = phase,
-                        onClick = { onOpenChat(contact.contactId) }
-                    )
+                LazyColumn(modifier = Modifier.fillMaxSize()) {
+                    items(filtered, key = { it.contactId }) { contact ->
+                        val conn = connMap[contact.contactId]
+                        val phase = ConnectionPhase.entries.firstOrNull { it.name == conn?.phase }
+                            ?: ConnectionPhase.OFFLINE
+                        val isConnected = phase.isConnected
+                        val isTyping = typingPeers.contains(contact.contactId)
+                        WhatsAppChatRow(
+                            contact = contact,
+                            isConnected = isConnected,
+                            transportLabel = conn?.transport ?: "NONE",
+                            isTyping = isTyping,
+                            onClick = { onOpenChat(contact.contactId) }
+                        )
+                        HorizontalDivider(
+                            modifier = Modifier.padding(start = 76.dp),
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)
+                        )
+                    }
                 }
             }
         }
@@ -301,71 +268,94 @@ fun HomeChatListScreen(
 }
 
 @Composable
-private fun ContactChatRow(
+private fun WhatsAppChatRow(
     contact: ContactEntity,
-    phase: ConnectionPhase,
+    isConnected: Boolean,
+    transportLabel: String,
+    isTyping: Boolean,
     onClick: () -> Unit
 ) {
-    val timeLabel = remember(contact.lastMessageAt) {
+    val timeText = remember(contact.lastMessageAt) {
         if (contact.lastMessageAt > 0L) {
             SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(contact.lastMessageAt))
         } else ""
     }
-    Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-        shape = MaterialTheme.shapes.medium,
+
+    Row(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
-            .testTag("contact_row_${contact.contactId}")
+            .padding(horizontal = 16.dp, vertical = 12.dp)
+            .testTag("chat_row_${contact.contactId}"),
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            ContactAvatar(
-                displayName = contact.displayName,
-                contactId = contact.contactId,
-                online = contact.isOnlinePresence,
-                p2pConnected = phase == ConnectionPhase.P2P_CONNECTED
-            )
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = contact.displayName,
-                        style = MaterialTheme.typography.titleMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    if (timeLabel.isNotBlank()) {
-                        Text(
-                            text = timeLabel,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
+        ContactAvatar(
+            displayName = contact.displayName,
+            contactId = contact.contactId,
+            size = 50.dp,
+            online = contact.isOnlinePresence,
+            p2pConnected = isConnected
+        )
+        Spacer(modifier = Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 Text(
-                    text = contact.lastMessagePreview.ifBlank { ContactIdGenerator.formatGrouped(contact.contactId) },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    text = contact.displayName,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
                 )
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    ConnectionPhaseBadge(phase = phase)
-                    if (contact.unreadCount > 0) {
-                        Badge { Text(contact.unreadCount.toString()) }
+                if (timeText.isNotEmpty()) {
+                    Text(
+                        text = timeText,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (contact.unreadCount > 0) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(3.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = when {
+                        isTyping -> "typing..."
+                        contact.lastMessagePreview.isNotBlank() -> contact.lastMessagePreview
+                        isConnected -> "Connected via $transportLabel · Encrypted"
+                        else -> "ID ${contact.contactId} · Tap to chat"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    fontStyle = if (isTyping) FontStyle.Italic else FontStyle.Normal,
+                    color = if (isTyping) MaterialTheme.colorScheme.primary
+                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                if (contact.unreadCount > 0) {
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Box(
+                        modifier = Modifier
+                            .size(22.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.primary),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (contact.unreadCount > 99) "99+" else contact.unreadCount.toString(),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onPrimary,
+                            fontWeight = FontWeight.Bold
+                        )
                     }
                 }
             }
@@ -385,92 +375,79 @@ fun ProfileScreen(
     onOpenSettings: () -> Unit
 ) {
     var editing by remember { mutableStateOf(false) }
-    var draftName by remember(identity?.displayName) { mutableStateOf(identity?.displayName ?: "") }
+    var nameDraft by remember(identity?.displayName) { mutableStateOf(identity?.displayName ?: "") }
 
     Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
-            TopAppBar(
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
-                title = { Text("My Profile", style = MaterialTheme.typography.headlineSmall) }
-            )
+            TopAppBar(title = { Text("Profile", fontWeight = FontWeight.Bold) })
         }
     ) { padding ->
-        Column(
+        LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .verticalScroll(rememberScrollState())
                 .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            if (identity != null) {
+            item {
                 Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-                    shape = MaterialTheme.shapes.large,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
                 ) {
-                    Column(
-                        modifier = Modifier.padding(18.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
+                    Column(modifier = Modifier.padding(18.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             ContactAvatar(
-                                displayName = identity.displayName,
-                                contactId = identity.contactId,
-                                size = 56.dp
+                                displayName = identity?.displayName ?: "P",
+                                contactId = identity?.contactId ?: "0000000000",
+                                size = 58.dp,
+                                p2pConnected = true
                             )
                             Spacer(modifier = Modifier.width(14.dp))
                             Column(modifier = Modifier.weight(1f)) {
-                                Text(identity.displayName, style = MaterialTheme.typography.titleLarge)
-                                Text(
-                                    text = ContactIdGenerator.formatGrouped(identity.contactId),
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
+                                if (editing) {
+                                    OutlinedTextField(
+                                        value = nameDraft,
+                                        onValueChange = { if (it.length <= 32) nameDraft = it },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                } else {
+                                    Text(
+                                        text = identity?.displayName ?: "PrivateLink User",
+                                        style = MaterialTheme.typography.titleLarge,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(
+                                        text = "ID: ${identity?.contactId ?: "----------"}",
+                                        fontFamily = JetBrainsMonoFontFamily,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                }
                             }
                             IconButton(
-                                onClick = { editing = !editing },
-                                modifier = Modifier.testTag("edit_profile_name_button")
-                            ) {
-                                Icon(Icons.Rounded.Edit, contentDescription = "Edit display name")
-                            }
-                        }
-
-                        if (editing) {
-                            OutlinedTextField(
-                                value = draftName,
-                                onValueChange = { draftName = it.take(40) },
-                                label = { Text("Display Name") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            Button(
                                 onClick = {
-                                    onUpdateDisplayName(draftName)
-                                    editing = false
+                                    if (editing) {
+                                        onUpdateDisplayName(nameDraft)
+                                        editing = false
+                                    } else {
+                                        editing = true
+                                    }
                                 },
-                                modifier = Modifier.align(Alignment.End)
+                                modifier = Modifier.testTag("edit_name_button")
                             ) {
-                                Text("Save")
+                                Icon(Icons.Filled.Edit, contentDescription = "Edit display name")
                             }
                         }
-
-                        Text(
-                            text = "Key Fingerprint: ${identity.keyFingerprintHex.chunked(4).joinToString(" ")}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
                     }
                 }
             }
 
-            SectionHeader("Identity & Security")
-            ProfileMenuRow(Icons.Rounded.Badge, "My Contact ID & QR Code", "Share your 10-digit ID securely", onOpenMyId, "menu_my_id")
-            ProfileMenuRow(Icons.Rounded.Block, "Blocked Contacts", "Manage blocked peer IDs", onOpenBlocked, "menu_blocked")
-            ProfileMenuRow(Icons.Rounded.FolderShared, "File Transfers", "Active, paused, and verified P2P files", onOpenTransfers, "menu_transfers")
-            ProfileMenuRow(Icons.Rounded.Troubleshoot, "Connection Diagnostics", "Render server health, ICE & protocol config", onOpenDiagnostics, "menu_diagnostics")
-            ProfileMenuRow(Icons.Rounded.Settings, "Privacy & Security Settings", "Themes, Always Connected mode, backup, keys", onOpenSettings, "menu_settings")
+            item { ProfileMenuRow(AppIcons.QrCode, "My Contact ID & QR", "Share your ID or direct IP", onOpenMyId) }
+            item { ProfileMenuRow(AppIcons.WifiRadar, "P2P Network Diagnostics", "LAN mDNS, local port & STUN status", onOpenDiagnostics) }
+            item { ProfileMenuRow(AppIcons.Folder, "File Transfers", "View encrypted direct P2P files", onOpenTransfers) }
+            item { ProfileMenuRow(AppIcons.Block, "Blocked Contacts", "Manage blocked peer IDs", onOpenBlocked) }
+            item { ProfileMenuRow(Icons.Filled.Settings, "Privacy & Security", "Keys, theme, background mode & wipe", onOpenSettings) }
         }
     }
 }
@@ -480,25 +457,22 @@ private fun ProfileMenuRow(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     title: String,
     subtitle: String,
-    onClick: () -> Unit,
-    testTag: String
+    onClick: () -> Unit
 ) {
     Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-        shape = MaterialTheme.shapes.medium,
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .testTag(testTag)
+            .clickable(onClick = onClick),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
     ) {
         Row(
             modifier = Modifier.padding(16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(14.dp)
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+            Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(22.dp))
+            Spacer(modifier = Modifier.width(14.dp))
             Column(modifier = Modifier.weight(1f)) {
-                Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                Text(title, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodyLarge)
                 Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
@@ -509,25 +483,23 @@ private fun ProfileMenuRow(
 @Composable
 fun MyContactIdScreen(
     identity: UserIdentityEntity?,
+    diagnostics: DiagnosticsSnapshot,
     onBack: () -> Unit,
     onCopied: (String) -> Unit
 ) {
     val context = LocalContext.current
     val qrPayload = remember(identity) {
-        identity?.let {
-            QrCodeUtils.encodeContactPayload(it.contactId, it.displayName, it.keyFingerprintHex)
-        } ?: ""
+        if (identity == null) ""
+        else QrCodeUtils.encodeContactPayload(identity.contactId, identity.displayName, identity.keyFingerprintHex)
     }
 
     Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
-                title = { Text("My Contact ID") },
+                title = { Text("My Contact ID & QR") },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
+                    IconButton(onClick = onBack, modifier = Modifier.testTag("my_id_back_button")) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                     }
                 }
             )
@@ -537,72 +509,73 @@ fun MyContactIdScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .verticalScroll(rememberScrollState())
                 .padding(24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(18.dp)
+            verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             if (identity != null) {
-                QrCodeImage(
-                    content = qrPayload,
-                    size = 240.dp,
-                    contentDescription = "QR code for Contact ID ${identity.contactId}"
-                )
-                MonoContactIdText(contactId = identity.contactId)
+                QrCodeImage(content = qrPayload, size = 230.dp, contentDescription = "My PrivateLink QR")
+                MonoContactIdText(identity.contactId)
                 Text(
-                    text = "Formatted: ${ContactIdGenerator.formatGrouped(identity.contactId)}",
-                    style = MaterialTheme.typography.labelMedium,
+                    text = "Key FP: ${identity.keyFingerprintHex}",
+                    fontFamily = JetBrainsMonoFontFamily,
+                    style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Button(
-                        onClick = {
-                            val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            cb.setPrimaryClip(ClipData.newPlainText("PrivateLink Contact ID", identity.contactId))
-                            onCopied("Contact ID copied")
-                        },
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(50.dp)
-                            .testTag("copy_contact_id_button")
+                if (diagnostics.localIpAddress != null && diagnostics.localListenPort > 0) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        shape = RoundedCornerShape(12.dp)
                     ) {
-                        Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Text(
+                            text = "Direct Wi-Fi Address: ${diagnostics.localIpAddress}:${diagnostics.localListenPort}",
+                            fontFamily = JetBrainsMonoFontFamily,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                        )
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(
+                        onClick = {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(ClipData.newPlainText("PrivateLink ID", identity.contactId))
+                            onCopied("Contact ID copied!")
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(AppIcons.Copy, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(6.dp))
                         Text("Copy ID")
                     }
-                    OutlinedButton(
+                    Button(
                         onClick = {
-                            val share = Intent(Intent.ACTION_SEND).apply {
+                            val intent = Intent(Intent.ACTION_SEND).apply {
                                 type = "text/plain"
                                 putExtra(
                                     Intent.EXTRA_TEXT,
-                                    "Connect with me on PrivateLink.\nContact ID: ${identity.contactId}\nKey Fingerprint: ${identity.keyFingerprintHex.take(16)}"
+                                    "Add me on serverless PrivateLink!\nID: ${identity.contactId}\nDirect IP: ${diagnostics.localIpAddress ?: "n/a"}:${diagnostics.localListenPort}"
                                 )
                             }
-                            context.startActivity(Intent.createChooser(share, "Share Contact ID"))
+                            context.startActivity(Intent.createChooser(intent, "Share PrivateLink ID"))
                         },
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(50.dp)
-                            .testTag("share_contact_id_button")
+                        modifier = Modifier.weight(1f)
                     ) {
-                        Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(6.dp))
                         Text("Share")
                     }
                 }
-
-                HonestInfoBanner(
-                    title = "Not Proof of Identity",
-                    body = "Your 10-digit ID is a random identifier, not a phone number. Only your public identity key is registered on the signaling directory — private keys never leave this device.",
-                    icon = Icons.Rounded.Lock,
-                    accentColor = MaterialTheme.colorScheme.primary,
-                    containerColor = MaterialTheme.colorScheme.primaryContainer
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Filled.Lock, contentDescription = null, modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        "Private keys never leave this device.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
         }
     }

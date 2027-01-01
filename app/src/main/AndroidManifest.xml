@@ -1,10 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- Network & Connectivity (Install-time normal permissions) -->
+    <!-- Network & Serverless LAN Discovery (Install-time normal permissions) -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
 
     <!-- Optional Always-Connected Foreground Service & Boot recovery -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -14,12 +16,6 @@
 
     <!-- Android 13+ Runtime notification permission (requested only when enabling Always Connected mode) -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-
-    <!-- Optional Camera permission for live QR code scanning (runtime requested) -->
-    <uses-permission android:name="android.permission.CAMERA" />
-    <uses-feature
-        android:name="android.hardware.camera"
-        android:required="false" />
 
     <application
         android:name=".PrivateLinkApp"

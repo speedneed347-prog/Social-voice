@@ -30,6 +30,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        (application as PrivateLinkApp).container.repository.onAppForeground()
+        (application as PrivateLinkApp).container.repository.startLanService()
     }
 }

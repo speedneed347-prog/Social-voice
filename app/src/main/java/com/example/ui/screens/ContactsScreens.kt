@@ -8,7 +8,6 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -19,22 +18,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.Block
-import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.ImageSearch
-import androidx.compose.material.icons.rounded.PersonAdd
-import androidx.compose.material.icons.rounded.QrCodeScanner
-import androidx.compose.material.icons.rounded.Security
-import androidx.compose.material.icons.rounded.VerifiedUser
-import androidx.compose.material.icons.rounded.Warning
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -46,7 +35,6 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -64,11 +52,10 @@ import com.example.data.local.BlockedContactEntity
 import com.example.data.local.ContactEntity
 import com.example.data.local.ContactRelationshipEntity
 import com.example.data.local.VerificationRecordEntity
-import com.example.security.ContactIdGenerator
 import com.example.security.QrCodeUtils
+import com.example.ui.components.AppIcons
 import com.example.ui.components.ContactAvatar
 import com.example.ui.components.HonestInfoBanner
-import com.example.ui.components.QrCodeImage
 import com.example.ui.components.SectionHeader
 import com.example.ui.theme.JetBrainsMonoFontFamily
 
@@ -76,55 +63,48 @@ import com.example.ui.theme.JetBrainsMonoFontFamily
 @Composable
 fun AddContactScreen(
     isBusy: Boolean,
-    onAddAndOpenChat: (id: String, name: String?, fingerprint: String?) -> Unit,
+    onAddContact: (String, String?) -> Unit,
+    onOpenDiscover: () -> Unit,
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
-    var rawId by remember { mutableStateOf("") }
-    var nickname by remember { mutableStateOf("") }
-    var scannedFingerprint by remember { mutableStateOf<String?>(null) }
-    var localError by remember { mutableStateOf<String?>(null) }
+    var contactIdInput by remember { mutableStateOf("") }
+    var nameInput by remember { mutableStateOf("") }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
 
-    // Zero-permission Android Photo Picker to decode a saved QR image
     val qrPhotoPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
+        ActivityResultContracts.PickVisualMedia()
     ) { uri ->
-        if (uri != null) {
-            val bitmap = runCatching {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    val src = ImageDecoder.createSource(context.contentResolver, uri)
-                    ImageDecoder.decodeBitmap(src) { decoder, _, _ ->
-                        decoder.isMutableRequired = true
-                    }
-                } else {
-                    @Suppress("DEPRECATION")
-                    MediaStore.Images.Media.getBitmap(context.contentResolver, uri)
-                }
-            }.getOrNull()
-            val decoded = bitmap?.let { QrCodeUtils.decodeQrFromBitmap(it) }
-            val parsed = decoded?.let { QrCodeUtils.parseContactPayload(it) }
-            if (parsed != null) {
-                rawId = parsed.contactId
-                if (!parsed.displayName.isNullOrBlank()) nickname = parsed.displayName
-                scannedFingerprint = parsed.fingerprint
-                localError = null
+        uri ?: return@rememberLauncherForActivityResult
+        runCatching {
+            val bitmap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                ImageDecoder.decodeBitmap(ImageDecoder.createSource(context.contentResolver, uri))
+                    .copy(android.graphics.Bitmap.Config.ARGB_8888, false)
             } else {
-                localError = "No valid PrivateLink QR code found in that image."
+                @Suppress("DEPRECATION")
+                MediaStore.Images.Media.getBitmap(context.contentResolver, uri)
             }
+            val raw = QrCodeUtils.decodeQrFromBitmap(bitmap)
+            val parsed = raw?.let { QrCodeUtils.parseContactPayload(it) }
+            if (parsed != null) {
+                contactIdInput = parsed.contactId
+                parsed.displayName?.let { nameInput = it }
+                errorMsg = null
+            } else {
+                errorMsg = "No valid PrivateLink QR found in selected image."
+            }
+        }.onFailure {
+            errorMsg = "Could not read selected QR image."
         }
     }
 
-    val isValid = ContactIdGenerator.isValid(rawId)
-
     Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
                 title = { Text("Add Contact") },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
+                    IconButton(onClick = onBack, modifier = Modifier.testTag("add_contact_back_button")) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                     }
                 }
             )
@@ -134,98 +114,70 @@ fun AddContactScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .verticalScroll(rememberScrollState())
                 .padding(20.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            Text(
-                text = "Enter a peer's 10-digit Contact ID or import their QR code image to open a conversation and send a chat request.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+            HonestInfoBanner(
+                title = "Zero-Server Contact Pairing",
+                body = "Add a friend's 10-digit ID here, or tap Discover to auto-connect on the same Wi-Fi or exchange an Internet P2P Invite code."
             )
-
             OutlinedTextField(
-                value = rawId,
+                value = contactIdInput,
                 onValueChange = { input ->
-                    rawId = ContactIdGenerator.normalize(input)
-                    localError = null
+                    contactIdInput = input.filter { it.isDigit() }.take(10)
+                    errorMsg = null
                 },
-                label = { Text("10-Digit Contact ID") },
-                placeholder = { Text("5839201746") },
-                singleLine = true,
-                isError = localError != null || (rawId.isNotEmpty() && !isValid),
-                supportingText = {
-                    Text(
-                        localError ?: if (rawId.isNotEmpty() && !isValid) {
-                            "${rawId.length}/10 digits entered"
-                        } else {
-                            "Exact 10 digits required"
-                        }
-                    )
-                },
+                label = { Text("10-digit Contact ID") },
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                textStyle = MaterialTheme.typography.titleMedium.copy(fontFamily = JetBrainsMonoFontFamily),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("add_contact_id_input")
-            )
-
-            OutlinedTextField(
-                value = nickname,
-                onValueChange = { nickname = it.take(40) },
-                label = { Text("Local Nickname (Optional)") },
-                placeholder = { Text("Only stored on your device") },
                 singleLine = true,
+                isError = errorMsg != null,
+                supportingText = errorMsg?.let { { Text(it) } },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .testTag("add_contact_name_input")
+                    .testTag("contact_id_input")
             )
-
+            OutlinedTextField(
+                value = nameInput,
+                onValueChange = { if (it.length <= 32) nameInput = it },
+                label = { Text("Nickname (optional)") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
             OutlinedButton(
                 onClick = {
-                    qrPhotoPicker.launch(
-                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                    )
+                    qrPhotoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                 },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("import_qr_photo_button")
+            ) {
+                Icon(AppIcons.QrCode, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Import Contact QR Photo")
+            }
+            Button(
+                onClick = {
+                    if (contactIdInput.length != 10) {
+                        errorMsg = "Enter exactly 10 digits."
+                    } else {
+                        onAddContact(contactIdInput, nameInput.takeIf { it.isNotBlank() })
+                    }
+                },
+                enabled = !isBusy,
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(50.dp)
-                    .testTag("import_qr_image_button")
+                    .testTag("add_contact_submit_button")
             ) {
-                Icon(Icons.Rounded.ImageSearch, contentDescription = null, modifier = Modifier.size(20.dp))
-                Spacer(modifier = Modifier.width(8.dp))
-                Text("Scan QR from Photo")
+                Text("Add & Open Chat")
             }
-
-            if (scannedFingerprint != null) {
-                HonestInfoBanner(
-                    title = "QR Fingerprint Captured",
-                    body = "Fingerprint: ${scannedFingerprint!!.take(24)}... Verify after session handshake.",
-                    accentColor = MaterialTheme.colorScheme.primary,
-                    containerColor = MaterialTheme.colorScheme.primaryContainer,
-                    icon = Icons.Rounded.QrCodeScanner
-                )
-            }
-
-            Spacer(modifier = Modifier.height(6.dp))
-
-            Button(
-                onClick = {
-                    if (!isValid) {
-                        localError = "Enter exactly 10 digits."
-                    } else {
-                        onAddAndOpenChat(rawId, nickname.ifBlank { null }, scannedFingerprint)
-                    }
-                },
-                enabled = isValid && !isBusy,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(54.dp)
-                    .testTag("find_contact_button")
+            OutlinedButton(
+                onClick = onOpenDiscover,
+                modifier = Modifier.fillMaxWidth()
             ) {
-                Icon(Icons.Rounded.PersonAdd, contentDescription = null, modifier = Modifier.size(20.dp))
+                Icon(AppIcons.WifiRadar, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(8.dp))
-                Text("Find & Open Conversation")
+                Text("Open Wi-Fi / Internet P2P Discover")
             }
         }
     }
@@ -244,16 +196,13 @@ fun IncomingRequestsScreen(
     onBack: () -> Unit
 ) {
     val contactMap = remember(allContacts) { allContacts.associateBy { it.contactId } }
-
     Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
-                title = { Text("Contact Requests") },
+                title = { Text("Chat Requests") },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                     }
                 }
             )
@@ -262,115 +211,63 @@ fun IncomingRequestsScreen(
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(padding),
-            contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .padding(padding)
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            item { SectionHeader("Incoming Requests (${incoming.size})") }
+            item { SectionHeader("Incoming (${incoming.size})") }
             if (incoming.isEmpty()) {
                 item {
-                    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)) {
-                        Text(
-                            text = "No pending incoming chat requests.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(18.dp)
-                        )
-                    }
+                    Text(
+                        "No pending incoming requests.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             } else {
                 items(incoming, key = { it.contactId }) { req ->
-                    val name = contactMap[req.contactId]?.displayName ?: "Contact ${req.contactId.takeLast(4)}"
+                    val name = contactMap[req.contactId]?.displayName ?: req.contactId
                     Card(
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-                        shape = MaterialTheme.shapes.medium
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
                     ) {
-                        Column(
-                            modifier = Modifier.padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                ContactAvatar(name, req.contactId)
+                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                ContactAvatar(name, req.contactId, size = 42.dp)
+                                Spacer(modifier = Modifier.width(12.dp))
                                 Column {
-                                    Text(name, style = MaterialTheme.typography.titleMedium)
-                                    Text(
-                                        ContactIdGenerator.formatGrouped(req.contactId),
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
+                                    Text(name, fontWeight = FontWeight.SemiBold)
+                                    Text(req.contactId, fontFamily = JetBrainsMonoFontFamily, style = MaterialTheme.typography.bodySmall)
                                 }
                             }
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Button(
-                                    onClick = { onAccept(req.contactId) },
-                                    modifier = Modifier.weight(1f).testTag("accept_req_${req.contactId}")
-                                ) {
-                                    Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(modifier = Modifier.width(4.dp))
+                                Button(onClick = { onAccept(req.contactId); onOpenChat(req.contactId) }, modifier = Modifier.weight(1f)) {
                                     Text("Accept")
                                 }
-                                OutlinedButton(
-                                    onClick = { onDecline(req.contactId) },
-                                    modifier = Modifier.weight(1f).testTag("decline_req_${req.contactId}")
-                                ) {
-                                    Icon(Icons.Rounded.Close, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(modifier = Modifier.width(4.dp))
+                                OutlinedButton(onClick = { onDecline(req.contactId) }, modifier = Modifier.weight(1f)) {
                                     Text("Decline")
                                 }
-                                IconButton(
-                                    onClick = { onBlock(req.contactId) },
-                                    modifier = Modifier.testTag("block_req_${req.contactId}")
-                                ) {
-                                    Icon(Icons.Rounded.Block, contentDescription = "Block", tint = MaterialTheme.colorScheme.error)
+                                OutlinedButton(onClick = { onBlock(req.contactId) }) {
+                                    Icon(AppIcons.Block, contentDescription = "Block", modifier = Modifier.size(16.dp))
                                 }
                             }
                         }
                     }
                 }
             }
-
-            item {
-                Spacer(modifier = Modifier.height(6.dp))
-                SectionHeader("Sent Requests (${outgoing.size})")
-            }
-            if (outgoing.isEmpty()) {
-                item {
-                    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)) {
-                        Text(
-                            text = "No outgoing requests pending.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(18.dp)
-                        )
-                    }
-                }
-            } else {
-                items(outgoing, key = { it.contactId }) { req ->
-                    val name = contactMap[req.contactId]?.displayName ?: "Contact ${req.contactId.takeLast(4)}"
-                    Card(
-                        onClick = { onOpenChat(req.contactId) },
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(14.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column {
-                                Text(name, style = MaterialTheme.typography.titleMedium)
-                                Text(
-                                    text = if (req.syncedWithServer) "Pending recipient approval"
-                                    else "Saved locally · Awaiting server protocol",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = if (req.syncedWithServer) MaterialTheme.colorScheme.secondary
-                                    else MaterialTheme.colorScheme.tertiary
-                                )
-                            }
-                            Text(
-                                req.contactId.takeLast(4),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+            item { SectionHeader("Outgoing (${outgoing.size})") }
+            items(outgoing, key = { "out_${it.contactId}" }) { req ->
+                val name = contactMap[req.contactId]?.displayName ?: req.contactId
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLowest)
+                ) {
+                    Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                        ContactAvatar(name, req.contactId, size = 40.dp)
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(name, fontWeight = FontWeight.SemiBold)
+                            Text("Waiting for peer approval", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
                 }
@@ -387,57 +284,49 @@ fun BlockedContactsScreen(
     onBack: () -> Unit
 ) {
     Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
                 title = { Text("Blocked Contacts") },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                     }
                 }
             )
         }
     ) { padding ->
         LazyColumn(
-            modifier = Modifier.fillMaxSize().padding(padding),
-            contentPadding = PaddingValues(16.dp),
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             if (blocked.isEmpty()) {
                 item {
-                    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)) {
-                        Text(
-                            text = "No blocked contacts.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(18.dp)
-                        )
-                    }
+                    Text(
+                        "No blocked contacts.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             } else {
                 items(blocked, key = { it.contactId }) { item ->
                     Card(
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
                     ) {
                         Row(
-                            modifier = Modifier.fillMaxWidth().padding(14.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier.padding(14.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
+                            ContactAvatar(item.displayName, item.contactId, size = 42.dp)
+                            Spacer(modifier = Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
-                                Text(item.displayName, style = MaterialTheme.typography.titleMedium)
-                                Text(
-                                    ContactIdGenerator.formatGrouped(item.contactId),
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.error
-                                )
+                                Text(item.displayName, fontWeight = FontWeight.SemiBold)
+                                Text(item.contactId, fontFamily = JetBrainsMonoFontFamily, style = MaterialTheme.typography.bodySmall)
                             }
-                            OutlinedButton(
-                                onClick = { onUnblock(item.contactId) },
-                                modifier = Modifier.testTag("unblock_${item.contactId}")
-                            ) {
+                            OutlinedButton(onClick = { onUnblock(item.contactId) }) {
                                 Text("Unblock")
                             }
                         }
@@ -453,19 +342,16 @@ fun BlockedContactsScreen(
 fun ContactVerificationScreen(
     contact: ContactEntity?,
     verification: VerificationRecordEntity?,
-    formattedSafetyNumber: String,
-    onSetVerified: (Boolean) -> Unit,
+    onVerify: () -> Unit,
     onBack: () -> Unit
 ) {
     Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
-                title = { Text("Contact Verification") },
+                title = { Text("Verify Security Number") },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                     }
                 }
             )
@@ -475,95 +361,56 @@ fun ContactVerificationScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .verticalScroll(rememberScrollState())
-                .padding(20.dp),
+                .padding(24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
+            Icon(
+                imageVector = if (verification?.keyChangedWarning == true) Icons.Filled.Warning
+                else if (verification?.isVerified == true) Icons.Filled.CheckCircle
+                else AppIcons.ShieldCheck,
+                contentDescription = null,
+                tint = if (verification?.keyChangedWarning == true) MaterialTheme.colorScheme.error
+                else MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(56.dp)
+            )
+            Text(
+                text = contact?.displayName ?: "Peer",
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold
+            )
             if (verification?.keyChangedWarning == true) {
                 HonestInfoBanner(
                     title = "Identity Key Changed!",
-                    body = "This contact's cryptographic identity key changed. This may indicate a reinstall or a potential man-in-the-middle attack. Compare Safety Numbers out-of-band before trusting.",
+                    body = "This contact's EC P-256 identity key changed since last verification. Confirm the 60-digit number in person before trusting.",
                     accentColor = MaterialTheme.colorScheme.error,
                     containerColor = MaterialTheme.colorScheme.errorContainer,
-                    icon = Icons.Rounded.Warning
+                    icon = Icons.Filled.Warning
                 )
             }
-
-            Text(
-                text = contact?.displayName ?: "Contact",
-                style = MaterialTheme.typography.headlineSmall
-            )
-            Text(
-                text = contact?.contactId?.let { ContactIdGenerator.formatGrouped(it) } ?: "",
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-
-            if (verification != null && verification.safetyNumber.isNotBlank()) {
-                QrCodeImage(
-                    content = "privatelink-verify:${verification.contactId}:${verification.safetyNumber}",
-                    size = 210.dp,
-                    contentDescription = "Safety number verification QR code"
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
+            ) {
+                Text(
+                    text = verification?.safetyNumber ?: "Connect directly once to complete the EC P-256 handshake and generate the 60-digit Safety Number.",
+                    fontFamily = if (verification != null) JetBrainsMonoFontFamily else null,
+                    style = if (verification != null) MaterialTheme.typography.titleMedium else MaterialTheme.typography.bodyMedium,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(20.dp)
                 )
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier.padding(18.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text(
-                            text = "60-DIGIT SAFETY NUMBER",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Text(
-                            text = formattedSafetyNumber,
-                            fontFamily = JetBrainsMonoFontFamily,
-                            style = MaterialTheme.typography.titleMedium,
-                            textAlign = TextAlign.Center,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                }
-
-                if (verification.isVerified) {
-                    HonestInfoBanner(
-                        title = "Identity Verified",
-                        body = "You verified this peer's cryptographic key. You will be alerted immediately if their key changes.",
-                        accentColor = MaterialTheme.colorScheme.primary,
-                        containerColor = MaterialTheme.colorScheme.primaryContainer,
-                        icon = Icons.Rounded.VerifiedUser
-                    )
-                    OutlinedButton(
-                        onClick = { onSetVerified(false) },
-                        modifier = Modifier.fillMaxWidth().height(50.dp)
-                    ) {
-                        Text("Reset Verification")
-                    }
-                } else {
-                    Button(
-                        onClick = { onSetVerified(true) },
-                        modifier = Modifier.fillMaxWidth().height(52.dp).testTag("mark_verified_button"),
-                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
-                    ) {
-                        Icon(Icons.Rounded.VerifiedUser, contentDescription = null)
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Mark Identity as Verified")
-                    }
-                }
-            } else {
-                HonestInfoBanner(
-                    title = "No Cryptographic Session Yet",
-                    body = "Once you exchange public pre-key bundles and establish a Signal Protocol session with this contact, their 60-digit Safety Number and QR code will appear here.",
-                    icon = Icons.Rounded.Security,
-                    accentColor = MaterialTheme.colorScheme.secondary,
-                    containerColor = MaterialTheme.colorScheme.secondaryContainer
-                )
+            }
+            Button(
+                onClick = onVerify,
+                enabled = verification != null && !verification.isVerified,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(50.dp)
+                    .testTag("mark_verified_button")
+            ) {
+                Text(if (verification?.isVerified == true) "Verified ✓" else "Mark Safety Number Verified")
             }
         }
     }

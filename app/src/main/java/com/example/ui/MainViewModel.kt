@@ -16,7 +16,7 @@ import com.example.data.local.UserIdentityEntity
 import com.example.data.local.VerificationRecordEntity
 import com.example.domain.DiagnosticsSnapshot
 import com.example.domain.PrivateLinkRepository
-import com.example.network.ServerProtocolConfig
+import com.example.p2p.LanPeerManager
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -44,9 +44,6 @@ class MainViewModel(val repository: PrivateLinkRepository) : ViewModel() {
     val allContacts: StateFlow<List<ContactEntity>> = repository.allContacts
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    val allRelationships: StateFlow<List<ContactRelationshipEntity>> = repository.allRelationships
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-
     val incomingRequests: StateFlow<List<ContactRelationshipEntity>> = repository.incomingRequests
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
@@ -56,23 +53,25 @@ class MainViewModel(val repository: PrivateLinkRepository) : ViewModel() {
     val blockedContacts: StateFlow<List<BlockedContactEntity>> = repository.blockedContacts
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    val fileTransfers: StateFlow<List<FileTransferEntity>> = repository.fileTransfers
+    val fileTransfers: StateFlow<List<FileTransferEntity>> = repository.allTransfers
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val connectionStates: StateFlow<List<ConnectionStateEntity>> = repository.connectionStates
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val discoveredLanPeers: StateFlow<List<LanPeerManager.DiscoveredLanPeer>> = repository.discoveredLanPeers
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val typingPeers: StateFlow<Set<String>> = repository.typingPeers
     val diagnostics: StateFlow<DiagnosticsSnapshot> = repository.diagnostics
 
-    val protocolConfig: StateFlow<ServerProtocolConfig> = repository.protocolConfig
-
-    val themeMode: StateFlow<ThemeMode> = repository.preferences.themeMode
+    val themeMode: StateFlow<ThemeMode> = repository.themeMode
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ThemeMode.DARK)
 
-    val backgroundMode: StateFlow<BackgroundMode> = repository.preferences.backgroundMode
+    val backgroundMode: StateFlow<BackgroundMode> = repository.backgroundMode
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), BackgroundMode.NORMAL)
 
-    val warnOnKeyChange: StateFlow<Boolean> = repository.preferences.warnOnKeyChange
+    val warnOnKeyChange: StateFlow<Boolean> = repository.warnOnKeyChange
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), true)
 
     private val _statusMessage = MutableStateFlow<String?>(null)
@@ -81,25 +80,29 @@ class MainViewModel(val repository: PrivateLinkRepository) : ViewModel() {
     private val _isBusy = MutableStateFlow(false)
     val isBusy: StateFlow<Boolean> = _isBusy.asStateFlow()
 
-    private val _exportedBackupJson = MutableStateFlow<String?>(null)
-    val exportedBackupJson: StateFlow<String?> = _exportedBackupJson.asStateFlow()
+    private val _generatedOfferCode = MutableStateFlow<String?>(null)
+    val generatedOfferCode: StateFlow<String?> = _generatedOfferCode.asStateFlow()
+
+    private val _generatedAnswerCode = MutableStateFlow<String?>(null)
+    val generatedAnswerCode: StateFlow<String?> = _generatedAnswerCode.asStateFlow()
 
     fun clearStatusMessage() {
         _statusMessage.value = null
     }
 
-    fun showMessage(message: String) {
-        _statusMessage.value = message
+    fun showMessage(msg: String) {
+        _statusMessage.value = msg
     }
 
-    fun clearExportedBackup() {
-        _exportedBackupJson.value = null
+    fun clearInviteCodes() {
+        _generatedOfferCode.value = null
+        _generatedAnswerCode.value = null
     }
 
     fun createIdentity(displayName: String, onDone: () -> Unit) {
         viewModelScope.launch {
             _isBusy.value = true
-            val result = repository.createLocalIdentity(displayName)
+            val result = repository.createIdentity(displayName)
             _isBusy.value = false
             result.onSuccess { onDone() }
                 .onFailure { _statusMessage.value = it.message ?: "Failed to create identity" }
@@ -109,49 +112,124 @@ class MainViewModel(val repository: PrivateLinkRepository) : ViewModel() {
     fun updateDisplayName(name: String) {
         viewModelScope.launch {
             repository.updateDisplayName(name)
-            _statusMessage.value = "Display name updated locally"
+            _statusMessage.value = "Display name updated"
         }
     }
 
-    fun addContact(
-        rawId: String,
-        optionalName: String? = null,
-        optionalFingerprint: String? = null,
-        onFound: (String) -> Unit
-    ) {
+    fun rotateIdentityKey() {
+        viewModelScope.launch {
+            val result = repository.rotateIdentityKey()
+            _statusMessage.value = result.fold(
+                onSuccess = { "Identity key rotated (${it.fingerprintHex.take(8)}...)" },
+                onFailure = { it.message ?: "Key rotation failed" }
+            )
+        }
+    }
+
+    fun restartLanScan() {
+        repository.restartLanDiscovery()
+        _statusMessage.value = "Scanning nearby Wi-Fi devices..."
+    }
+
+    fun connectToLanPeer(peer: LanPeerManager.DiscoveredLanPeer, onConnected: (String) -> Unit) {
         viewModelScope.launch {
             _isBusy.value = true
-            val result = repository.addOrLookupContact(rawId, optionalName, optionalFingerprint)
+            val res = repository.connectToLanPeer(peer, autoApprove = true)
             _isBusy.value = false
-            result.onSuccess { contact -> onFound(contact.contactId) }
-                .onFailure { _statusMessage.value = it.message ?: "Invalid Contact ID" }
-        }
-    }
-
-    fun sendChatRequest(contactId: String) {
-        viewModelScope.launch {
-            _isBusy.value = true
-            val result = repository.sendChatRequest(contactId)
-            _isBusy.value = false
-            _statusMessage.value = result.getOrElse { it.message ?: "Request failed" }
-        }
-    }
-
-    fun respondToRequest(contactId: String, accept: Boolean) {
-        viewModelScope.launch {
-            repository.respondToIncomingRequest(contactId, accept)
-            _statusMessage.value = if (accept) {
-                "Contact approved. Establishing secure P2P session when signaling is ready."
-            } else {
-                "Chat request declined."
+            res.onSuccess {
+                _statusMessage.value = "Connected directly to ${peer.displayName} over Wi-Fi!"
+                onConnected(peer.contactId)
+            }.onFailure {
+                _statusMessage.value = it.message ?: "Direct Wi-Fi connection failed"
             }
         }
     }
 
-    fun blockContact(contactId: String, reason: String = "Blocked by user") {
+    fun connectManualHostPort(host: String, portStr: String) {
+        val port = portStr.trim().toIntOrNull()
+        if (host.isBlank() || port == null || port !in 1..65535) {
+            _statusMessage.value = "Enter a valid IP address and port (1–65535)."
+            return
+        }
         viewModelScope.launch {
-            repository.blockContact(contactId, reason)
-            _statusMessage.value = "Contact blocked and P2P channel closed."
+            _isBusy.value = true
+            val res = repository.connectByHostPort(host, port)
+            _isBusy.value = false
+            res.onSuccess { _statusMessage.value = "Connected directly to $host:$port!" }
+                .onFailure { _statusMessage.value = it.message ?: "Unable to connect to $host:$port" }
+        }
+    }
+
+    fun generateInternetOfferInvite() {
+        viewModelScope.launch {
+            _isBusy.value = true
+            val res = repository.createInternetInviteCode()
+            _isBusy.value = false
+            res.onSuccess {
+                _generatedOfferCode.value = it
+                _statusMessage.value = "Invite code ready! Share it with your friend."
+            }.onFailure {
+                _statusMessage.value = it.message ?: "Could not generate WebRTC invite"
+            }
+        }
+    }
+
+    fun acceptInternetOffer(offerCode: String, onPeerReady: (String) -> Unit) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            val res = repository.acceptInternetInviteCode(offerCode)
+            _isBusy.value = false
+            res.onSuccess { (contactId, answerCode) ->
+                _generatedAnswerCode.value = answerCode
+                _statusMessage.value = "Answer code ready! Send it back to finish connecting."
+                onPeerReady(contactId)
+            }.onFailure {
+                _statusMessage.value = it.message ?: "Invalid invite code"
+            }
+        }
+    }
+
+    fun applyInternetAnswer(answerCode: String, onPeerReady: (String) -> Unit) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            val res = repository.applyInternetAnswerCode(answerCode)
+            _isBusy.value = false
+            res.onSuccess { contactId ->
+                _generatedOfferCode.value = null
+                _statusMessage.value = "Direct Internet P2P channel opening!"
+                onPeerReady(contactId)
+            }.onFailure {
+                _statusMessage.value = it.message ?: "Invalid answer code"
+            }
+        }
+    }
+
+    fun addContact(rawId: String, nameHint: String? = null, onAdded: (String) -> Unit) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            val res = repository.addContactById(rawId, nameHint)
+            _isBusy.value = false
+            res.onSuccess { msg ->
+                _statusMessage.value = msg
+                onAdded(rawId.filter { it.isDigit() })
+            }.onFailure {
+                _statusMessage.value = it.message ?: "Invalid Contact ID"
+            }
+        }
+    }
+
+    fun approveRequest(contactId: String) {
+        viewModelScope.launch { repository.approveIncomingRequest(contactId) }
+    }
+
+    fun declineRequest(contactId: String) {
+        viewModelScope.launch { repository.declineIncomingRequest(contactId) }
+    }
+
+    fun blockContact(contactId: String) {
+        viewModelScope.launch {
+            repository.blockContact(contactId)
+            _statusMessage.value = "Contact blocked."
         }
     }
 
@@ -162,10 +240,10 @@ class MainViewModel(val repository: PrivateLinkRepository) : ViewModel() {
         }
     }
 
-    fun setContactVerified(contactId: String, verified: Boolean) {
+    fun markVerified(contactId: String) {
         viewModelScope.launch {
-            repository.setContactVerified(contactId, verified)
-            _statusMessage.value = if (verified) "Identity marked as Verified." else "Verification reset."
+            repository.markContactVerified(contactId)
+            _statusMessage.value = "Safety number verified!"
         }
     }
 
@@ -176,96 +254,29 @@ class MainViewModel(val repository: PrivateLinkRepository) : ViewModel() {
         replyToPreview: String? = null
     ) {
         viewModelScope.launch {
-            val result = repository.sendMessage(contactId, body, replyToId, replyToPreview)
-            result.onFailure { _statusMessage.value = it.message ?: "Failed to queue message" }
+            repository.sendTextMessage(contactId, body, replyToId, replyToPreview)
+                .onFailure { _statusMessage.value = it.message ?: "Message failed" }
         }
     }
 
-    fun retryMessage(messageId: String) {
-        viewModelScope.launch { repository.retryPendingMessage(messageId) }
+    fun sendTyping(contactId: String, isTyping: Boolean) {
+        repository.sendTypingIndicator(contactId, isTyping)
     }
 
     fun deleteMessage(messageId: String) {
-        viewModelScope.launch { repository.deleteLocalMessage(messageId) }
+        viewModelScope.launch { repository.deleteMessage(messageId) }
     }
 
     fun queueFileTransfer(contactId: String, uri: Uri) {
         viewModelScope.launch {
-            val result = repository.queueFileTransfer(contactId, uri)
-            result.onSuccess {
-                _statusMessage.value = "Queued ${it.fileName} for direct P2P encrypted transfer."
-            }.onFailure {
-                _statusMessage.value = it.message ?: "Failed to prepare file transfer"
-            }
+            repository.queueFileTransfer(contactId, uri)
+                .onSuccess { _statusMessage.value = "Sending ${it.fileName} directly (E2EE)..." }
+                .onFailure { _statusMessage.value = it.message ?: "File transfer failed" }
         }
     }
 
-    fun pauseTransfer(transferId: String) {
-        repository.fileTransferEngine.pauseTransfer(transferId)
-    }
-
-    fun resumeTransfer(transferId: String) {
-        repository.fileTransferEngine.startOrResumeOutgoing(transferId)
-    }
-
-    fun initiateP2p(contactId: String) {
-        viewModelScope.launch {
-            val result = repository.initiateP2pConnection(contactId)
-            result.onFailure { _statusMessage.value = it.message ?: "Unable to start P2P connection" }
-        }
-    }
-
-    fun checkServerHealth() {
-        viewModelScope.launch {
-            _isBusy.value = true
-            val res = repository.checkSignalingHealth(maxAttempts = 4)
-            _isBusy.value = false
-            _statusMessage.value = res.detail
-        }
-    }
-
-    fun reconnectSignaling() {
-        viewModelScope.launch {
-            _isBusy.value = true
-            val result = repository.reconnectSignaling()
-            _isBusy.value = false
-            _statusMessage.value = result.fold(
-                onSuccess = { "Connected to signaling WebSocket." },
-                onFailure = { it.message ?: "Signaling connection failed" }
-            )
-        }
-    }
-
-    fun saveProtocolConfig(config: ServerProtocolConfig) {
-        viewModelScope.launch {
-            repository.saveServerProtocolConfig(config)
-            _statusMessage.value = "Server protocol contract saved."
-        }
-    }
-
-    fun rotatePreKeys() {
-        viewModelScope.launch {
-            val result = repository.rotatePreKeys()
-            _statusMessage.value = result.fold(
-                onSuccess = { "Rotated signed & one-time pre-keys (ID #$it)." },
-                onFailure = { it.message ?: "Key rotation failed" }
-            )
-        }
-    }
-
-    fun exportBackup(passphrase: String) {
-        viewModelScope.launch {
-            if (passphrase.length < 8) {
-                _statusMessage.value = "Use at least 8 characters for backup encryption."
-                return@launch
-            }
-            val chars = passphrase.toCharArray()
-            val result = repository.exportEncryptedBackup(chars)
-            chars.fill('\u0000')
-            result.onSuccess { _exportedBackupJson.value = it }
-                .onFailure { _statusMessage.value = it.message ?: "Backup export failed" }
-        }
-    }
+    fun pauseTransfer(id: String) = repository.pauseTransfer(id)
+    fun resumeTransfer(id: String) = repository.resumeTransfer(id)
 
     fun setThemeMode(mode: ThemeMode) {
         viewModelScope.launch { repository.setThemeMode(mode) }
@@ -276,26 +287,21 @@ class MainViewModel(val repository: PrivateLinkRepository) : ViewModel() {
     }
 
     fun setWarnOnKeyChange(enabled: Boolean) {
-        viewModelScope.launch { repository.preferences.setWarnOnKeyChange(enabled) }
+        viewModelScope.launch { repository.setWarnOnKeyChange(enabled) }
     }
 
-    fun wipeAllData(onDone: () -> Unit) {
+    fun deleteAllData(onDone: () -> Unit) {
         viewModelScope.launch {
-            repository.wipeAllLocalData()
+            repository.deleteAllLocalData()
             onDone()
         }
     }
 
+    fun setActiveChatPeer(contactId: String?) = repository.setActiveChatPeer(contactId)
     fun observeContact(id: String): Flow<ContactEntity?> = repository.observeContact(id)
-    fun observeRelationship(id: String): Flow<ContactRelationshipEntity?> = repository.observeRelationship(id)
     fun observeConnectionState(id: String): Flow<ConnectionStateEntity?> = repository.observeConnectionState(id)
     fun observeVerification(id: String): Flow<VerificationRecordEntity?> = repository.observeVerification(id)
     fun observeMessages(id: String): Flow<List<ChatMessageEntity>> = repository.observeMessages(id)
-    fun searchMessages(id: String, query: String): Flow<List<ChatMessageEntity>> =
-        repository.searchMessages(id, query)
-
-    fun setActiveChatContact(id: String?) = repository.setActiveChatContact(id)
-    fun formatSafetyNumber(raw: String): String = repository.formatSafetyNumber(raw)
 
     class Factory(private val repository: PrivateLinkRepository) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")

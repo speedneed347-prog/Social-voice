@@ -17,13 +17,11 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.outlined.Info
-import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.CloudOff
-import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.Security
-import androidx.compose.material.icons.rounded.Sync
-import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
@@ -96,15 +94,14 @@ fun StatusPill(
 fun ConnectionPhaseBadge(phase: ConnectionPhase, modifier: Modifier = Modifier) {
     val cs = MaterialTheme.colorScheme
     val (color, bg, icon) = when (phase) {
-        ConnectionPhase.P2P_CONNECTED -> Triple(cs.primary, cs.primaryContainer, Icons.Rounded.CheckCircle)
+        ConnectionPhase.LAN_CONNECTED,
+        ConnectionPhase.WEBRTC_CONNECTED -> Triple(cs.primary, cs.primaryContainer, Icons.Filled.CheckCircle)
+        ConnectionPhase.DISCOVERING -> Triple(cs.secondary, cs.secondaryContainer, AppIcons.WifiRadar)
         ConnectionPhase.CONNECTING,
-        ConnectionPhase.RECONNECTING,
-        ConnectionPhase.SERVER_SLEEPING,
-        ConnectionPhase.WAITING_FOR_SIGNALING -> Triple(cs.secondary, cs.secondaryContainer, Icons.Rounded.Sync)
-        ConnectionPhase.PROTOCOL_NOT_CONFIGURED -> Triple(cs.tertiary, cs.tertiaryContainer, Icons.Rounded.Warning)
-        ConnectionPhase.DIRECT_CONNECTION_FAILED -> Triple(cs.error, cs.errorContainer, Icons.Rounded.Warning)
+        ConnectionPhase.RECONNECTING -> Triple(cs.secondary, cs.secondaryContainer, Icons.Filled.Refresh)
+        ConnectionPhase.DIRECT_CONNECTION_FAILED -> Triple(cs.error, cs.errorContainer, Icons.Filled.Warning)
         ConnectionPhase.PEER_OFFLINE,
-        ConnectionPhase.OFFLINE -> Triple(cs.onSurfaceVariant, cs.surfaceVariant, Icons.Rounded.CloudOff)
+        ConnectionPhase.OFFLINE -> Triple(cs.onSurfaceVariant, cs.surfaceVariant, Icons.Filled.Lock)
     }
     StatusPill(label = phase.label, color = color, containerColor = bg, icon = icon, modifier = modifier)
 }
@@ -113,12 +110,12 @@ fun ConnectionPhaseBadge(phase: ConnectionPhase, modifier: Modifier = Modifier) 
 fun E2eeStatusBadge(status: E2eeSessionStatus, modifier: Modifier = Modifier) {
     val cs = MaterialTheme.colorScheme
     val (color, bg, icon) = when (status) {
-        E2eeSessionStatus.VERIFIED -> Triple(cs.primary, cs.primaryContainer, Icons.Rounded.Security)
-        E2eeSessionStatus.ESTABLISHED_UNVERIFIED -> Triple(cs.tertiary, cs.tertiaryContainer, Icons.Rounded.Lock)
+        E2eeSessionStatus.VERIFIED -> Triple(cs.primary, cs.primaryContainer, AppIcons.ShieldCheck)
+        E2eeSessionStatus.ESTABLISHED_UNVERIFIED -> Triple(cs.tertiary, cs.tertiaryContainer, Icons.Filled.Lock)
         E2eeSessionStatus.KEY_CHANGED_WARNING,
-        E2eeSessionStatus.FAILED -> Triple(cs.error, cs.errorContainer, Icons.Rounded.Warning)
-        E2eeSessionStatus.ESTABLISHING -> Triple(cs.secondary, cs.secondaryContainer, Icons.Rounded.Sync)
-        E2eeSessionStatus.NOT_ESTABLISHED -> Triple(cs.onSurfaceVariant, cs.surfaceVariant, Icons.Rounded.Lock)
+        E2eeSessionStatus.FAILED -> Triple(cs.error, cs.errorContainer, Icons.Filled.Warning)
+        E2eeSessionStatus.ESTABLISHING -> Triple(cs.secondary, cs.secondaryContainer, Icons.Filled.Refresh)
+        E2eeSessionStatus.NOT_ESTABLISHED -> Triple(cs.onSurfaceVariant, cs.surfaceVariant, Icons.Filled.Lock)
     }
     StatusPill(label = status.label, color = color, containerColor = bg, icon = icon, modifier = modifier)
 }

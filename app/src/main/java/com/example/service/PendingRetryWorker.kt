@@ -12,9 +12,8 @@ import com.example.PrivateLinkApp
 import java.util.concurrent.TimeUnit
 
 /**
- * Battery-efficient WorkManager task for Normal Mode.
- * Performs lightweight signaling server wake-up health checks and attempts to connect
- * if configured — never claims guaranteed real-time background delivery.
+ * Lightweight WorkManager task that refreshes local LAN discovery and retries
+ * direct peer connections for queued offline messages. Zero server pings.
  */
 class PendingRetryWorker(
     appContext: Context,
@@ -23,13 +22,12 @@ class PendingRetryWorker(
 
     override suspend fun doWork(): Result {
         val app = applicationContext as? PrivateLinkApp ?: return Result.failure()
-        val repo = app.container.repository
-        repo.checkSignalingHealth(maxAttempts = 2)
+        app.container.repository.refreshDiscoveryAndRetry()
         return Result.success()
     }
 
     companion object {
-        private const val WORK_NAME = "privatelink_periodic_health_check"
+        private const val WORK_NAME = "privatelink_p2p_retry"
 
         fun schedule(context: Context) {
             runCatching {
@@ -48,7 +46,9 @@ class PendingRetryWorker(
         }
 
         fun cancel(context: Context) {
-            WorkManager.getInstance(context).cancelUniqueWork(WORK_NAME)
+            runCatching {
+                WorkManager.getInstance(context).cancelUniqueWork(WORK_NAME)
+            }
         }
     }
 }

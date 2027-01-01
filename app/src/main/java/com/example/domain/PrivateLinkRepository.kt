@@ -2,7 +2,6 @@ package com.example.domain
 
 import android.content.Context
 import android.net.Uri
-import android.util.Base64
 import com.example.data.local.BackgroundMode
 import com.example.data.local.BlockedContactEntity
 import com.example.data.local.ChatMessageEntity
@@ -20,119 +19,111 @@ import com.example.data.local.VerificationRecordEntity
 import com.example.network.DecryptedChatPayload
 import com.example.network.DecryptedFileMetaPayload
 import com.example.network.P2pWireEnvelope
-import com.example.network.ServerProtocolAdapter
-import com.example.network.ServerProtocolConfig
-import com.example.network.SignalingEvent
+import com.example.p2p.LanPeerManager
 import com.example.security.ContactIdGenerator
+import com.example.security.E2eeCryptoCore
+import com.example.security.E2eeCryptoManager
 import com.example.security.KeystoreVault
-import com.example.security.SignalProtocolManager
 import com.example.service.NetworkMonitor
-import com.example.service.PendingRetryWorker
-import com.example.service.PrivateLinkForegroundService
 import com.example.transfer.FileTransferEngine
 import com.example.webrtc.WebRtcPeerManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import org.json.JSONObject
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Single source of truth coordinating:
- * - Encrypted Room DB (SQLCipher + Android Keystore)
- * - Signal Protocol E2EE (X3DH/PQXDH + Double Ratchet)
- * - Render Signaling Server Adapter (strictly metadata & SDP/ICE)
- * - Native WebRTC P2P DataChannel (STUN only, zero TURN/relay)
- * - Streaming Chunked E2EE File Transfer Engine
+ * Single source of truth for 100% serverless peer-to-peer PrivateLink.
+ *
+ * Dual direct transports (ZERO servers, ZERO relay, ZERO TURN):
+ * 1. Automatic Wi-Fi / Hotspot / LAN via NsdManager (_privatelink._tcp.) + Direct TCP sockets
+ * 2. Direct Internet P2P via WebRTC DataChannel (STUN-only compressed Offer/Answer invite codes)
+ *
+ * Sensitive fields in Room are encrypted at rest via Android Keystore AES-256-GCM.
  */
 class PrivateLinkRepository(
     private val context: Context,
     private val dao: PrivateLinkDao,
     private val keystoreVault: KeystoreVault,
-    private val signalManager: SignalProtocolManager,
-    private val serverAdapter: ServerProtocolAdapter,
-    val preferences: PreferencesRepository
+    private val e2eeManager: E2eeCryptoManager,
+    private val preferences: PreferencesRepository
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val json = Json { ignoreUnknownKeys = true }
-
-    private val _lastReconnectAttemptAt = MutableStateFlow<Long?>(null)
-    private val _activeContactId = MutableStateFlow<String?>(null)
-
-    val userIdentity: Flow<UserIdentityEntity?> = dao.observeUserIdentity()
-    val approvedContacts: Flow<List<ContactEntity>> = dao.observeApprovedContacts()
-    val allContacts: Flow<List<ContactEntity>> = dao.observeAllContacts()
-    val allRelationships: Flow<List<ContactRelationshipEntity>> = dao.observeAllRelationships()
-    val incomingRequests: Flow<List<ContactRelationshipEntity>> = dao.observeIncomingRequests()
-    val outgoingRequests: Flow<List<ContactRelationshipEntity>> = dao.observeOutgoingRequests()
-    val blockedContacts: Flow<List<BlockedContactEntity>> = dao.observeBlockedContacts()
-    val fileTransfers: Flow<List<FileTransferEntity>> = dao.observeAllTransfers()
-    val connectionStates: Flow<List<ConnectionStateEntity>> = dao.observeConnectionStates()
-    val pendingMessageCount: Flow<Int> = dao.observePendingMessageCount()
-    val pendingTransferCount: Flow<Int> = dao.observePendingTransferCount()
-    val protocolConfig: StateFlow<ServerProtocolConfig> = serverAdapter.config
-
-    val networkMonitor = NetworkMonitor(context) { newType ->
-        scope.launch {
-            _lastReconnectAttemptAt.value = System.currentTimeMillis()
-            webRtcManager.restartIceForAllActivePeers()
-            if (serverAdapter.config.value.hasMinimumSignalingContract()) {
-                reconnectSignaling()
-            }
+    private val networkMonitor = NetworkMonitor(context) { netType ->
+        if (netType != "Offline") {
+            lanManager.refreshNetworkState()
         }
     }
 
+    private val _diagnostics = MutableStateFlow(DiagnosticsSnapshot())
+    val diagnostics: StateFlow<DiagnosticsSnapshot> = _diagnostics.asStateFlow()
+
+    private val _typingPeers = MutableStateFlow<Set<String>>(emptySet())
+    val typingPeers: StateFlow<Set<String>> = _typingPeers.asStateFlow()
+    private val typingClearJobs = ConcurrentHashMap<String, Job>()
+
+    private val _activeChatPeerId = MutableStateFlow<String?>(null)
+
+    val lanManager: LanPeerManager = LanPeerManager(
+        context = context,
+        onSocketConnected = { peerKey, host, port, _ ->
+            sendHandshakeOverLan(peerKey, host, port)
+        },
+        onSocketDisconnected = { _, boundContactId ->
+            if (boundContactId != null) {
+                updatePeerOfflineIfUnconnected(boundContactId)
+            }
+            refreshDiagnostics()
+        }
+    )
+
     val webRtcManager: WebRtcPeerManager = WebRtcPeerManager(
         context = context,
-        onLocalOffer = { contactId, sdp ->
+        onPeerStateChanged = { contactId, snapshot ->
             scope.launch {
-                val me = signalManager.ensureLoaded()?.contactId ?: return@launch
-                serverAdapter.sendSdpOffer(me, contactId, sdp)
-            }
-        },
-        onLocalAnswer = { contactId, sdp ->
-            scope.launch {
-                val me = signalManager.ensureLoaded()?.contactId ?: return@launch
-                serverAdapter.sendSdpAnswer(me, contactId, sdp)
-            }
-        },
-        onLocalIceCandidate = { contactId, sdpMid, sdpMLineIndex, candidate ->
-            scope.launch {
-                val me = signalManager.ensureLoaded()?.contactId ?: return@launch
-                serverAdapter.sendIceCandidate(me, contactId, sdpMid, sdpMLineIndex, candidate)
-            }
-        },
-        onPeerStateChanged = { contactId, snap ->
-            scope.launch {
-                val e2eeState = computeE2eeStatus(contactId)
+                val transport = when {
+                    lanManager.isConnected(contactId) -> P2pTransport.LAN
+                    snapshot.phase.isConnected -> P2pTransport.WEBRTC
+                    else -> P2pTransport.NONE
+                }
+                val existing = dao.getVerification(contactId)
+                val e2eeState = when {
+                    existing?.keyChangedWarning == true -> E2eeSessionStatus.KEY_CHANGED_WARNING
+                    existing?.isVerified == true -> E2eeSessionStatus.VERIFIED
+                    e2eeManager.hasSession(contactId) -> E2eeSessionStatus.ESTABLISHED_UNVERIFIED
+                    else -> E2eeSessionStatus.NOT_ESTABLISHED
+                }
+                val phase = if (transport == P2pTransport.LAN) ConnectionPhase.LAN_CONNECTED else snapshot.phase
                 dao.upsertConnectionState(
                     ConnectionStateEntity(
                         contactId = contactId,
-                        phase = snap.phase.name,
-                        iceGatheringState = snap.iceGatheringState,
-                        iceConnectionState = snap.iceConnectionState,
-                        dataChannelState = snap.dataChannelState,
+                        phase = phase.name,
+                        transport = transport.name,
+                        iceGatheringState = snapshot.iceGatheringState,
+                        iceConnectionState = snapshot.iceConnectionState,
+                        dataChannelState = snapshot.dataChannelState,
                         e2eeState = e2eeState.name,
-                        lastError = snap.lastError,
-                        lastConnectedAt = snap.lastConnectedAt,
+                        lastError = snapshot.lastError,
+                        lastConnectedAt = snapshot.lastConnectedAt,
                         updatedAt = System.currentTimeMillis()
                     )
                 )
-                if (snap.phase == ConnectionPhase.P2P_CONNECTED) {
-                    flushPendingMessages(contactId)
-                    fileTransferEngine.resumePendingTransfersForPeer(contactId)
+                if (snapshot.phase == ConnectionPhase.WEBRTC_CONNECTED) {
+                    sendHandshakeOverWebRtc(contactId)
                 }
+                refreshDiagnostics()
             }
         }
     )
@@ -141,769 +132,835 @@ class PrivateLinkRepository(
         context = context,
         dao = dao,
         keystoreVault = keystoreVault,
-        isPeerConnected = { contactId -> webRtcManager.isDataChannelOpen(contactId) },
-        sendSignalEncryptedMeta = { contactId, meta ->
-            sendEncryptedFileMeta(contactId, meta)
-        },
-        sendRawEnvelope = { contactId, envelopeJson ->
-            webRtcManager.sendText(contactId, envelopeJson)
-        },
-        localUserIdProvider = {
-            kotlinx.coroutines.runBlocking { signalManager.ensureLoaded()?.contactId }
-        }
+        isPeerConnected = { cid -> isPeerConnected(cid) && runBlockingHasSessionFallback(cid) },
+        sendSignalEncryptedMeta = { cid, meta -> sendEncryptedFileMeta(cid, meta) },
+        sendRawEnvelope = { cid, envJson -> sendRawFrame(cid, envJson) },
+        localUserIdProvider = { cachedLocalContactId }
     )
 
-    val diagnostics: StateFlow<DiagnosticsSnapshot> = combine(
-        serverAdapter.config,
-        serverAdapter.healthResult,
-        serverAdapter.webSocketStatus,
-        serverAdapter.lastConnectedAt,
-        combine(
-            serverAdapter.lastError,
-            webRtcManager.peerSnapshots,
-            pendingMessageCount,
-            pendingTransferCount,
-            combine(
-                _lastReconnectAttemptAt,
-                networkMonitor.networkType,
-                _activeContactId
-            ) { recon, net, activeId -> Triple(recon, net, activeId) }
-        ) { err, peers, pendMsg, pendFile, triple ->
-            DiagnosticsExtra(err, peers, pendMsg, pendFile, triple.first, triple.second, triple.third)
-        }
-    ) { cfg, health, ws, lastWsAt, extra ->
-        val peerSnap = extra.activeContactId?.let { extra.peers[it] }
-            ?: extra.peers.values.firstOrNull { it.phase == ConnectionPhase.P2P_CONNECTED }
-            ?: extra.peers.values.firstOrNull()
+    @Volatile
+    private var cachedLocalContactId: String? = null
+    private val readySessionPeers = ConcurrentHashMap.newKeySet<String>()
 
-        val p2pPhase = when {
-            peerSnap != null -> peerSnap.phase
-            !cfg.hasMinimumSignalingContract() -> ConnectionPhase.PROTOCOL_NOT_CONFIGURED
-            health?.status == ServerHealthStatus.WAKING_UP -> ConnectionPhase.SERVER_SLEEPING
-            ws == WebSocketStatus.CONNECTING -> ConnectionPhase.WAITING_FOR_SIGNALING
-            else -> ConnectionPhase.OFFLINE
-        }
-
-        val e2eeState = extra.activeContactId?.let {
-            kotlinx.coroutines.runBlocking { computeE2eeStatus(it) }
-        } ?: E2eeSessionStatus.NOT_ESTABLISHED
-
-        DiagnosticsSnapshot(
-            serverBaseUrl = cfg.baseUrl,
-            isProtocolConfigured = cfg.hasMinimumSignalingContract(),
-            serverHealthStatus = health?.status ?: ServerHealthStatus.UNKNOWN,
-            serverHttpCode = health?.httpCode,
-            serverLatencyMs = health?.latencyMs,
-            lastHealthCheckAt = health?.checkedAt,
-            wakeAttempts = health?.attempts ?: 0,
-            webSocketStatus = ws,
-            lastSignalingConnectedAt = lastWsAt,
-            stunStatus = "STUN Configured (${webRtcManager.stunServers.size} servers · TURN Disabled)",
-            stunServers = webRtcManager.stunServers,
-            turnEnabled = false,
-            relayEnabled = false,
-            iceGatheringState = peerSnap?.iceGatheringState ?: "NEW",
-            iceConnectionState = peerSnap?.iceConnectionState ?: "NEW",
-            dataChannelState = peerSnap?.dataChannelState ?: "CLOSED",
-            p2pPhase = p2pPhase,
-            e2eeStatus = e2eeState,
-            pendingMessageCount = extra.pendingMessages,
-            pendingTransferCount = extra.pendingTransfers,
-            lastReconnectAttemptAt = extra.lastReconnectAt,
-            networkType = extra.networkType,
-            lastError = peerSnap?.lastError ?: extra.serverError,
-            missingProtocolFields = cfg.missingFields()
-        )
-    }.stateIn(
-        scope = scope,
-        started = SharingStarted.Eagerly,
-        initialValue = DiagnosticsSnapshot(
-            serverBaseUrl = serverAdapter.config.value.baseUrl,
-            isProtocolConfigured = serverAdapter.config.value.hasMinimumSignalingContract(),
-            stunServers = webRtcManager.stunServers,
-            missingProtocolFields = serverAdapter.config.value.missingFields()
-        )
-    )
-
-    private data class DiagnosticsExtra(
-        val serverError: String?,
-        val peers: Map<String, WebRtcPeerManager.PeerConnectionSnapshot>,
-        val pendingMessages: Int,
-        val pendingTransfers: Int,
-        val lastReconnectAt: Long?,
-        val networkType: String,
-        val activeContactId: String?
-    )
+    // --- Public Flows (automatically decrypt sensitive Room text columns) ---
+    val userIdentity: Flow<UserIdentityEntity?> = dao.observeUserIdentity()
+    val approvedContacts: Flow<List<ContactEntity>> = dao.observeApprovedContacts().map { list ->
+        list.map { it.copy(lastMessagePreview = keystoreVault.decryptText(it.lastMessagePreview)) }
+    }
+    val allContacts: Flow<List<ContactEntity>> = dao.observeAllContacts().map { list ->
+        list.map { it.copy(lastMessagePreview = keystoreVault.decryptText(it.lastMessagePreview)) }
+    }
+    val allRelationships: Flow<List<ContactRelationshipEntity>> = dao.observeAllRelationships()
+    val incomingRequests: Flow<List<ContactRelationshipEntity>> = dao.observeIncomingRequests()
+    val outgoingRequests: Flow<List<ContactRelationshipEntity>> = dao.observeOutgoingRequests()
+    val blockedContacts: Flow<List<BlockedContactEntity>> = dao.observeBlockedContacts()
+    val allTransfers: Flow<List<FileTransferEntity>> = dao.observeAllTransfers()
+    val connectionStates: Flow<List<ConnectionStateEntity>> = dao.observeConnectionStates()
+    val discoveredLanPeers: Flow<List<LanPeerManager.DiscoveredLanPeer>> = lanManager.discoveredPeers
+    val themeMode: Flow<ThemeMode> = preferences.themeMode
+    val backgroundMode: Flow<BackgroundMode> = preferences.backgroundMode
+    val warnOnKeyChange: Flow<Boolean> = preferences.warnOnKeyChange
 
     init {
+        _diagnostics.value = _diagnostics.value.copy(stunServers = webRtcManager.stunServers)
         networkMonitor.start()
+
         scope.launch {
-            preferences.protocolConfig.collect { savedCfg ->
-                serverAdapter.updateConfig(savedCfg)
+            dao.observeUserIdentity().collect { identity ->
+                cachedLocalContactId = identity?.contactId
+                if (identity != null) {
+                    lanManager.start(identity.contactId, identity.displayName, identity.keyFingerprintHex)
+                }
             }
         }
         scope.launch {
-            serverAdapter.events.collect { event ->
-                handleSignalingEvent(event)
+            lanManager.incomingFrames.collect { frame ->
+                handleIncomingEnvelope(
+                    rawJson = frame.json,
+                    lanPeerKey = frame.peerKey,
+                    lanHost = frame.host,
+                    fromWebRtcContactId = null
+                )
             }
         }
         scope.launch {
-            webRtcManager.incomingMessages.collect { incoming ->
-                handleIncomingP2pData(incoming)
-            }
-        }
-    }
-
-    // --- Identity Lifecycle ---
-    suspend fun createLocalIdentity(displayName: String): Result<UserIdentityEntity> =
-        runCatching {
-            val identity = signalManager.createNewIdentity(displayName)
-            // Attempt server directory registration ONLY if protocol is configured
-            if (serverAdapter.config.value.isProtocolConfigured &&
-                serverAdapter.config.value.registerPath.isNotBlank()
-            ) {
-                val bundle = signalManager.buildPublicPreKeyBundlePayload()
-                val tokenResult = serverAdapter.registerIdentity(bundle, identity.displayName)
-                tokenResult.getOrNull()?.let { token ->
-                    keystoreVault.saveEncryptedValue(KEY_SERVER_AUTH_TOKEN, token)
-                    dao.upsertUserIdentity(identity.copy(isRegisteredOnServer = true))
-                }
-            }
-            identity
-        }
-
-    suspend fun updateDisplayName(name: String) {
-        val current = dao.getUserIdentity() ?: return
-        dao.updateDisplayName(current.contactId, name.trim().ifBlank { current.displayName }.take(40))
-    }
-
-    suspend fun rotatePreKeys(): Result<Int> = runCatching {
-        val newSignedId = signalManager.rotateSignedAndOneTimePreKeys()
-        dao.getUserIdentity()?.let {
-            dao.upsertUserIdentity(it.copy(lastKeyRotationAt = System.currentTimeMillis()))
-        }
-        newSignedId
-    }
-
-    suspend fun exportEncryptedBackup(passphrase: CharArray): Result<String> =
-        withContext(Dispatchers.IO) {
-            runCatching {
-                val identity = dao.getUserIdentity() ?: error("No local identity exists")
-                val contacts = dao.observeAllContacts().first()
-                val relationships = dao.observeAllRelationships().first()
-                val payload = JSONObject().apply {
-                    put("app", "PrivateLink")
-                    put("version", 1)
-                    put("contactId", identity.contactId)
-                    put("displayName", identity.displayName)
-                    put("registrationId", identity.registrationId)
-                    put("publicIdentityKeyB64", identity.publicIdentityKeyB64)
-                    put("keyFingerprintHex", identity.keyFingerprintHex)
-                    put("exportedAt", System.currentTimeMillis())
-                    put("contactCount", contacts.size)
-                    put("approvedCount", relationships.count { it.status == "APPROVED" })
-                }.toString()
-                val encrypted = keystoreVault.encryptBackupPayload(payload, passphrase)
-                JSONObject().apply {
-                    put("version", encrypted.version)
-                    put("iterations", encrypted.iterations)
-                    put("salt", encrypted.saltB64)
-                    put("iv", encrypted.ivB64)
-                    put("ciphertext", encrypted.ciphertextB64)
-                }.toString(2)
-            }
-        }
-
-    // --- Signaling Server & Diagnostics ---
-    suspend fun checkSignalingHealth(maxAttempts: Int = 3) =
-        serverAdapter.checkHealthWithWakeup(maxAttempts)
-
-    suspend fun saveServerProtocolConfig(config: ServerProtocolConfig) {
-        preferences.saveProtocolConfig(config)
-        serverAdapter.updateConfig(config)
-        if (config.hasMinimumSignalingContract()) {
-            reconnectSignaling()
-        }
-    }
-
-    suspend fun reconnectSignaling(): Result<Unit> {
-        _lastReconnectAttemptAt.value = System.currentTimeMillis()
-        val health = serverAdapter.checkHealthWithWakeup(maxAttempts = 3)
-        if (health.status != ServerHealthStatus.REACHABLE) {
-            return Result.failure(IllegalStateException(health.detail))
-        }
-        val me = signalManager.ensureLoaded()
-            ?: return Result.failure(IllegalStateException("Create your Contact ID first."))
-        val token = keystoreVault.getEncryptedValue(KEY_SERVER_AUTH_TOKEN)
-        return serverAdapter.connectWebSocket(me.contactId, token)
-    }
-
-    // --- Contacts & Chat Requests ---
-    suspend fun addOrLookupContact(rawId: String, optionalName: String? = null, optionalFingerprint: String? = null): Result<ContactEntity> =
-        withContext(Dispatchers.IO) {
-            runCatching {
-                val id = ContactIdGenerator.normalize(rawId)
-                require(ContactIdGenerator.isValid(id)) { "Contact ID must be exactly 10 digits." }
-                val me = dao.getUserIdentity()
-                require(me?.contactId != id) { "You cannot add your own Contact ID." }
-
-                val existing = dao.getContact(id)
-                val lookup = serverAdapter.lookupContact(id).getOrNull()
-                val name = lookup?.displayName
-                    ?: optionalName?.takeIf { it.isNotBlank() }
-                    ?: existing?.displayName
-                    ?: "Contact ${id.takeLast(4)}"
-
-                val contact = ContactEntity(
-                    contactId = id,
-                    displayName = name,
-                    publicIdentityKeyB64 = lookup?.publicKeyBundle?.identityKeyB64 ?: existing?.publicIdentityKeyB64,
-                    keyFingerprintHex = optionalFingerprint ?: existing?.keyFingerprintHex,
-                    addedAt = existing?.addedAt ?: System.currentTimeMillis(),
-                    isOnlinePresence = lookup?.isOnline ?: false,
-                    lastSeenAt = if (lookup?.isOnline == true) System.currentTimeMillis() else existing?.lastSeenAt,
-                    lastMessagePreview = existing?.lastMessagePreview ?: "",
-                    lastMessageAt = existing?.lastMessageAt ?: 0L,
-                    unreadCount = existing?.unreadCount ?: 0
+            webRtcManager.incomingMessages.collect { msg ->
+                val raw = String(msg.bytes, Charsets.UTF_8)
+                handleIncomingEnvelope(
+                    rawJson = raw,
+                    lanPeerKey = null,
+                    lanHost = null,
+                    fromWebRtcContactId = msg.contactId
                 )
-                dao.upsertContact(contact)
-
-                // If server returned a public pre-key bundle, establish Signal session immediately
-                lookup?.publicKeyBundle?.let { bundle ->
-                    signalManager.establishSession(bundle)
-                }
-
-                contact
             }
         }
-
-    suspend fun sendChatRequest(contactId: String): Result<String> = withContext(Dispatchers.IO) {
-        val me = signalManager.ensureLoaded()
-            ?: return@withContext Result.failure(IllegalStateException("Local identity missing"))
-        if (dao.isBlocked(contactId)) {
-            return@withContext Result.failure(IllegalStateException("Unblock this contact before requesting to chat."))
+        scope.launch {
+            lanManager.discoveredPeers.collect { refreshDiagnostics() }
         }
-        val now = System.currentTimeMillis()
-        // Save local pending outgoing relationship metadata immediately
-        dao.upsertRelationship(
-            ContactRelationshipEntity(
-                contactId = contactId,
-                status = RelationshipStatus.PENDING_OUTGOING.name,
-                requestedAt = now,
-                updatedAt = now,
-                syncedWithServer = false
-            )
-        )
-        val result = serverAdapter.sendChatRequest(me.contactId, contactId, me.publicIdentityKeyB64)
-        if (result.isSuccess) {
-            dao.upsertRelationship(
-                ContactRelationshipEntity(
-                    contactId = contactId,
-                    status = RelationshipStatus.PENDING_OUTGOING.name,
-                    requestedAt = now,
-                    updatedAt = now,
-                    syncedWithServer = true
-                )
-            )
-            Result.success("Chat request sent via signaling server.")
-        } else {
-            val reason = result.exceptionOrNull()?.message
-                ?: "Signaling server protocol not configured."
-            Result.failure(IllegalStateException("Saved locally as pending. Server delivery failed: $reason"))
+        scope.launch {
+            lanManager.connectedContactIds.collect { refreshDiagnostics() }
         }
-    }
-
-    suspend fun respondToIncomingRequest(contactId: String, accept: Boolean) =
-        withContext(Dispatchers.IO) {
-            val now = System.currentTimeMillis()
-            val me = signalManager.ensureLoaded()
-            if (accept) {
-                dao.approveContactAtomic(contactId, now)
-                if (me != null) {
-                    val serverOk = serverAdapter.respondToChatRequest(me.contactId, contactId, true).isSuccess
-                    if (serverOk) {
-                        dao.upsertRelationship(
-                            ContactRelationshipEntity(
-                                contactId = contactId,
-                                status = RelationshipStatus.APPROVED.name,
-                                requestedAt = now,
-                                updatedAt = now,
-                                syncedWithServer = true
-                            )
-                        )
-                    }
-                    // Attempt real pre-key fetch + P2P negotiation
-                    serverAdapter.fetchPreKeyBundle(contactId).getOrNull()?.let { bundle ->
-                        signalManager.establishSession(bundle)
-                    }
-                    if (serverAdapter.config.value.hasMinimumSignalingContract()) {
-                        webRtcManager.createOffer(contactId)
-                    }
-                }
-            } else {
-                dao.upsertRelationship(
-                    ContactRelationshipEntity(
-                        contactId = contactId,
-                        status = RelationshipStatus.DECLINED.name,
-                        requestedAt = now,
-                        updatedAt = now,
-                        syncedWithServer = false
-                    )
-                )
-                if (me != null) {
-                    serverAdapter.respondToChatRequest(me.contactId, contactId, false)
+        scope.launch {
+            lanManager.nsdStatus.collect { refreshDiagnostics() }
+        }
+        scope.launch {
+            lanManager.listenPort.collect { refreshDiagnostics() }
+        }
+        scope.launch {
+            dao.observePendingMessageCount().collect { count ->
+                _diagnostics.value = _diagnostics.value.copy(pendingMessageCount = count)
+            }
+        }
+        scope.launch {
+            dao.observePendingTransferCount().collect { count ->
+                _diagnostics.value = _diagnostics.value.copy(pendingTransferCount = count)
+            }
+        }
+        scope.launch {
+            networkMonitor.networkType.collect { net ->
+                _diagnostics.value = _diagnostics.value.copy(networkType = net)
+                if (net != "Offline") {
+                    lanManager.refreshNetworkState()
                 }
             }
         }
-
-    suspend fun blockContact(contactId: String, reason: String = "Blocked by user") =
-        withContext(Dispatchers.IO) {
-            val contact = dao.getContact(contactId)
-            val displayName = contact?.displayName ?: "Contact ${contactId.takeLast(4)}"
-            webRtcManager.closePeer(contactId)
-            dao.blockContactAtomic(contactId, displayName, reason, System.currentTimeMillis())
-            signalManager.ensureLoaded()?.let { me ->
-                serverAdapter.blockContact(me.contactId, contactId)
-            }
-        }
-
-    suspend fun unblockContact(contactId: String) = withContext(Dispatchers.IO) {
-        dao.removeBlockedContact(contactId)
-        val existing = dao.getRelationship(contactId)
-        if (existing?.status == RelationshipStatus.BLOCKED.name) {
-            dao.upsertRelationship(
-                existing.copy(
-                    status = RelationshipStatus.NONE.name,
-                    updatedAt = System.currentTimeMillis(),
-                    syncedWithServer = false
-                )
-            )
-        }
     }
 
-    // --- Contact Verification ---
+    fun observeContact(contactId: String): Flow<ContactEntity?> = dao.observeContact(contactId).map {
+        it?.copy(lastMessagePreview = keystoreVault.decryptText(it.lastMessagePreview))
+    }
+
+    fun observeRelationship(contactId: String): Flow<ContactRelationshipEntity?> =
+        dao.observeRelationship(contactId)
+
     fun observeVerification(contactId: String): Flow<VerificationRecordEntity?> =
         dao.observeVerification(contactId)
 
-    suspend fun setContactVerified(contactId: String, verified: Boolean) =
-        withContext(Dispatchers.IO) {
-            val existing = dao.getVerification(contactId) ?: return@withContext
-            dao.upsertVerification(
-                existing.copy(
-                    isVerified = verified,
-                    verifiedAt = if (verified) System.currentTimeMillis() else null,
-                    keyChangedWarning = false
+    fun observeConnectionState(contactId: String): Flow<ConnectionStateEntity?> =
+        dao.observeConnectionState(contactId)
+
+    fun observeMessages(contactId: String): Flow<List<ChatMessageEntity>> =
+        dao.observeMessages(contactId).map { list ->
+            list.map { msg ->
+                msg.copy(
+                    body = keystoreVault.decryptText(msg.body),
+                    replyToPreview = msg.replyToPreview?.let { keystoreVault.decryptText(it) }
                 )
-            )
-        }
-
-    // --- Direct P2P Connection ---
-    fun setActiveChatContact(contactId: String?) {
-        _activeContactId.value = contactId
-        if (contactId != null) {
-            scope.launch { dao.clearUnread(contactId) }
-        }
-    }
-
-    fun observeContact(contactId: String): Flow<ContactEntity?> = dao.observeContact(contactId)
-    fun observeRelationship(contactId: String): Flow<ContactRelationshipEntity?> = dao.observeRelationship(contactId)
-    fun observeConnectionState(contactId: String): Flow<ConnectionStateEntity?> = dao.observeConnectionState(contactId)
-    fun observeMessages(contactId: String): Flow<List<ChatMessageEntity>> = dao.observeMessages(contactId)
-    fun searchMessages(contactId: String, query: String): Flow<List<ChatMessageEntity>> =
-        dao.searchMessages(contactId, query)
-
-    suspend fun initiateP2pConnection(contactId: String): Result<Unit> = withContext(Dispatchers.IO) {
-        val rel = dao.getRelationship(contactId)
-        if (rel?.status != RelationshipStatus.APPROVED.name) {
-            return@withContext Result.failure(
-                IllegalStateException("Contact must accept your chat request before establishing P2P.")
-            )
-        }
-        if (!serverAdapter.config.value.hasMinimumSignalingContract()) {
-            return@withContext Result.failure(
-                IllegalStateException("Signaling server protocol contract is not configured yet.")
-            )
-        }
-        _lastReconnectAttemptAt.value = System.currentTimeMillis()
-        if (!signalManager.hasSession(contactId)) {
-            serverAdapter.fetchPreKeyBundle(contactId).getOrNull()?.let { bundle ->
-                signalManager.establishSession(bundle)
             }
         }
-        webRtcManager.createOffer(contactId, iceRestart = false)
+
+    fun observeTransfersForContact(contactId: String): Flow<List<FileTransferEntity>> =
+        dao.observeTransfersForContact(contactId)
+
+    fun setActiveChatPeer(contactId: String?) {
+        _activeChatPeerId.value = contactId
+        if (contactId != null) {
+            scope.launch {
+                dao.clearUnread(contactId)
+            }
+        }
     }
 
-    // --- Messaging & Offline Queue ---
-    suspend fun sendMessage(
+    fun startLanService() {
+        scope.launch {
+            val identity = dao.getUserIdentity() ?: return@launch
+            lanManager.start(identity.contactId, identity.displayName, identity.keyFingerprintHex)
+            refreshDiagnostics()
+        }
+    }
+
+    fun restartLanDiscovery() {
+        lanManager.restartDiscovery()
+        refreshDiagnostics()
+    }
+
+    suspend fun refreshDiscoveryAndRetry() {
+        lanManager.refreshNetworkState()
+        val connected = lanManager.connectedContactIds.value +
+            webRtcManager.peerSnapshots.value.filterValues { it.phase.isConnected }.keys
+        connected.forEach { cid ->
+            flushPendingMessages(cid)
+            fileTransferEngine.resumePendingTransfersForPeer(cid)
+        }
+    }
+
+    // --- Identity ---
+    suspend fun createIdentity(displayName: String): Result<E2eeCryptoManager.LocalIdentity> = runCatching {
+        val identity = e2eeManager.getOrCreateLocalIdentity(displayName)
+        cachedLocalContactId = identity.contactId
+        lanManager.start(identity.contactId, identity.displayName, identity.fingerprintHex)
+        identity
+    }
+
+    suspend fun updateDisplayName(newName: String) {
+        e2eeManager.updateDisplayName(newName)
+    }
+
+    suspend fun rotateIdentityKey(): Result<E2eeCryptoManager.LocalIdentity> {
+        readySessionPeers.clear()
+        return e2eeManager.rotateIdentityKey()
+    }
+
+    // --- Direct LAN Connection ---
+    suspend fun connectToLanPeer(
+        peer: LanPeerManager.DiscoveredLanPeer,
+        autoApprove: Boolean = true
+    ): Result<Unit> = runCatching {
+        val existing = dao.getContact(peer.contactId)
+        val now = System.currentTimeMillis()
+        dao.upsertContact(
+            (existing ?: ContactEntity(
+                contactId = peer.contactId,
+                displayName = peer.displayName,
+                addedAt = now
+            )).copy(
+                displayName = peer.displayName.ifBlank { existing?.displayName ?: peer.contactId },
+                peerHost = peer.host,
+                peerPort = peer.port,
+                lastSeenAt = now
+            )
+        )
+        if (autoApprove) {
+            dao.approveContactAtomic(peer.contactId, now)
+        }
+        lanManager.connectToPeer(peer.host, peer.port).getOrThrow()
+    }
+
+    suspend fun connectByHostPort(host: String, port: Int): Result<Unit> = runCatching {
+        lanManager.connectToPeer(host.trim(), port).getOrThrow()
+    }
+
+    // --- Serverless Internet WebRTC Invite/Answer ---
+    suspend fun createInternetInviteCode(): Result<String> {
+        val identity = dao.getUserIdentity() ?: return Result.failure(IllegalStateException("Create identity first"))
+        return webRtcManager.createServerlessOfferInvite(
+            localContactId = identity.contactId,
+            localDisplayName = identity.displayName,
+            localPublicKeyB64 = identity.publicIdentityKeyB64
+        )
+    }
+
+    suspend fun acceptInternetInviteCode(offerCode: String): Result<Pair<String, String>> {
+        val identity = dao.getUserIdentity() ?: return Result.failure(IllegalStateException("Create identity first"))
+        return webRtcManager.acceptServerlessOfferAndCreateAnswer(
+            offerCode = offerCode,
+            localContactId = identity.contactId,
+            localDisplayName = identity.displayName,
+            localPublicKeyB64 = identity.publicIdentityKeyB64
+        ).map { (remoteInvite, answerCode) ->
+            upsertContactFromInvite(remoteInvite.contactId, remoteInvite.displayName, remoteInvite.publicKeyB64)
+            remoteInvite.contactId to answerCode
+        }
+    }
+
+    suspend fun applyInternetAnswerCode(answerCode: String): Result<String> {
+        return webRtcManager.completeServerlessAnswer(answerCode).map { remoteInvite ->
+            upsertContactFromInvite(remoteInvite.contactId, remoteInvite.displayName, remoteInvite.publicKeyB64)
+            remoteInvite.contactId
+        }
+    }
+
+    private suspend fun upsertContactFromInvite(contactId: String, displayName: String, publicKeyB64: String) {
+        val now = System.currentTimeMillis()
+        val existing = dao.getContact(contactId)
+        val fpHex = runCatching { E2eeCryptoCore.computeFingerprintHex(publicKeyB64) }.getOrNull()
+        dao.upsertContact(
+            (existing ?: ContactEntity(
+                contactId = contactId,
+                displayName = displayName.ifBlank { "Contact $contactId" },
+                addedAt = now
+            )).copy(
+                displayName = displayName.ifBlank { existing?.displayName ?: "Contact $contactId" },
+                publicIdentityKeyB64 = publicKeyB64,
+                keyFingerprintHex = fpHex,
+                lastSeenAt = now
+            )
+        )
+        dao.approveContactAtomic(contactId, now)
+    }
+
+    // --- Contacts & Relationships ---
+    suspend fun addContactById(
+        targetContactId: String,
+        displayNameHint: String? = null,
+        note: String = ""
+    ): Result<String> {
+        val normalized = ContactIdGenerator.normalize(targetContactId)
+        if (!ContactIdGenerator.isValid(normalized)) {
+            return Result.failure(IllegalArgumentException("Enter a valid 10-digit Contact ID."))
+        }
+        val local = dao.getUserIdentity()
+            ?: return Result.failure(IllegalStateException("Local identity not initialized."))
+        if (normalized == local.contactId) {
+            return Result.failure(IllegalArgumentException("You cannot add your own Contact ID."))
+        }
+        if (dao.isBlocked(normalized)) {
+            return Result.failure(IllegalStateException("This contact is blocked."))
+        }
+
+        val now = System.currentTimeMillis()
+        val existing = dao.getContact(normalized)
+        val name = displayNameHint?.takeIf { it.isNotBlank() } ?: existing?.displayName ?: "Peer ${normalized.takeLast(4)}"
+        dao.upsertContact(
+            (existing ?: ContactEntity(contactId = normalized, displayName = name, addedAt = now)).copy(
+                displayName = name
+            )
+        )
+        dao.approveContactAtomic(normalized, now)
+
+        // If discovered on the same Wi-Fi right now, connect automatically!
+        val lanPeer = lanManager.discoveredPeers.value.firstOrNull { it.contactId == normalized }
+        if (lanPeer != null) {
+            connectToLanPeer(lanPeer, autoApprove = true)
+            return Result.success("Connected directly to $name on local Wi-Fi!")
+        }
+        val host = existing?.peerHost
+        val port = existing?.peerPort
+        if (!host.isNullOrBlank() && port != null) {
+            connectByHostPort(host, port)
+        }
+        return Result.success("Added $name. Connect on the same Wi-Fi or exchange an Internet P2P Invite code.")
+    }
+
+    suspend fun approveIncomingRequest(contactId: String) {
+        val now = System.currentTimeMillis()
+        dao.approveContactAtomic(contactId, now)
+        val localId = cachedLocalContactId ?: return
+        val response = P2pWireEnvelope(
+            messageId = UUID.randomUUID().toString(),
+            type = "CHAT_RESPONSE",
+            senderId = localId,
+            timestamp = now,
+            approved = true
+        )
+        sendRawFrame(contactId, json.encodeToString(response))
+    }
+
+    suspend fun declineIncomingRequest(contactId: String) {
+        val now = System.currentTimeMillis()
+        val existing = dao.getRelationship(contactId)
+        dao.upsertRelationship(
+            ContactRelationshipEntity(
+                contactId = contactId,
+                status = RelationshipStatus.DECLINED.name,
+                requestedAt = existing?.requestedAt ?: now,
+                updatedAt = now
+            )
+        )
+        val localId = cachedLocalContactId ?: return
+        val response = P2pWireEnvelope(
+            messageId = UUID.randomUUID().toString(),
+            type = "CHAT_RESPONSE",
+            senderId = localId,
+            timestamp = now,
+            approved = false
+        )
+        sendRawFrame(contactId, json.encodeToString(response))
+    }
+
+    suspend fun blockContact(contactId: String, reason: String = "") {
+        val contact = dao.getContact(contactId)
+        dao.blockContactAtomic(contactId, contact?.displayName ?: contactId, reason, System.currentTimeMillis())
+        lanManager.disconnectContact(contactId)
+        webRtcManager.closePeer(contactId)
+        readySessionPeers.remove(contactId)
+    }
+
+    suspend fun unblockContact(contactId: String) {
+        dao.removeBlockedContact(contactId)
+        dao.approveContactAtomic(contactId, System.currentTimeMillis())
+    }
+
+    // --- Messaging (E2EE + Typing + Read Receipts + Offline Queue) ---
+    suspend fun sendTextMessage(
         contactId: String,
         body: String,
-        replyToId: String? = null,
+        replyToMessageId: String? = null,
         replyToPreview: String? = null
-    ): Result<ChatMessageEntity> = withContext(Dispatchers.IO) {
-        runCatching {
-            val cleanBody = body.trim()
-            require(cleanBody.isNotEmpty()) { "Message cannot be empty" }
-            val me = signalManager.ensureLoaded() ?: error("Create your Contact ID first")
-            val messageId = UUID.randomUUID().toString()
-            val now = System.currentTimeMillis()
+    ): Result<MessageStatus> {
+        val trimmed = body.trim()
+        if (trimmed.isEmpty()) return Result.failure(IllegalArgumentException("Message is empty"))
+        if (dao.isBlocked(contactId)) return Result.failure(IllegalStateException("Contact is blocked"))
+        val local = dao.getUserIdentity() ?: return Result.failure(IllegalStateException("No local identity"))
 
-            val message = ChatMessageEntity(
+        val now = System.currentTimeMillis()
+        val messageId = UUID.randomUUID().toString()
+        val isVerified = dao.getVerification(contactId)?.isVerified == true
+
+        val entity = ChatMessageEntity(
+            messageId = messageId,
+            contactId = contactId,
+            isOutgoing = true,
+            body = keystoreVault.encryptText(trimmed),
+            messageType = "TEXT",
+            replyToMessageId = replyToMessageId,
+            replyToPreview = replyToPreview?.let { keystoreVault.encryptText(it.take(80)) },
+            status = MessageStatus.PENDING.name,
+            timestamp = now,
+            e2eeVerified = isVerified
+        )
+        dao.insertMessageIfAbsent(entity)
+        dao.updateLastMessage(contactId, keystoreVault.encryptText(trimmed.take(80)), now)
+
+        val payloadJson = json.encodeToString(
+            DecryptedChatPayload(
                 messageId = messageId,
-                contactId = contactId,
-                isOutgoing = true,
-                body = cleanBody,
-                messageType = "TEXT",
-                replyToMessageId = replyToId,
-                replyToPreview = replyToPreview,
-                status = MessageStatus.PENDING.name,
+                body = trimmed,
                 timestamp = now,
-                e2eeVerified = dao.getVerification(contactId)?.isVerified ?: false
+                replyToMessageId = replyToMessageId,
+                replyToPreview = replyToPreview?.take(80)
             )
-            dao.insertMessageIfAbsent(message)
-            dao.updateLastMessage(contactId, cleanBody.take(80), now)
+        )
 
-            val payload = DecryptedChatPayload(
-                messageId = messageId,
-                body = cleanBody,
-                timestamp = now,
-                replyToMessageId = replyToId,
-                replyToPreview = replyToPreview
-            )
-            val payloadJson = json.encodeToString(payload)
-
-            val sentNow = trySendEncryptedChat(me.contactId, contactId, messageId, payloadJson)
-            if (sentNow) {
+        if (isPeerConnected(contactId) && e2eeManager.hasSession(contactId)) {
+            val sent = encryptAndSendPayload(contactId, messageId, "CHAT", payloadJson, now)
+            if (sent) {
                 dao.updateMessageStatus(messageId, MessageStatus.SENT.name)
-                message.copy(status = MessageStatus.SENT.name)
-            } else {
-                // Hold locally in sender's encrypted queue — NEVER route through Render server!
-                dao.upsertPendingMessage(
-                    PendingMessageEntity(
-                        messageId = messageId,
-                        contactId = contactId,
-                        payloadJson = payloadJson,
-                        attemptCount = 1,
-                        lastAttemptAt = now,
-                        lastError = if (!webRtcManager.isDataChannelOpen(contactId)) {
-                            "Direct P2P DataChannel offline; queued locally."
-                        } else {
-                            "Signal E2EE session not established yet; queued locally."
-                        },
-                        queuedAt = now
-                    )
-                )
-                message
+                return Result.success(MessageStatus.SENT)
             }
         }
+
+        // Queue encrypted at rest in local Room DB until peer reconnects directly
+        dao.upsertPendingMessage(
+            PendingMessageEntity(
+                messageId = messageId,
+                contactId = contactId,
+                payloadJson = keystoreVault.encryptText(payloadJson),
+                queuedAt = now
+            )
+        )
+        // Best-effort LAN reconnect if peer address is known
+        val peer = dao.getContact(contactId)
+        val lanDiscovered = lanManager.discoveredPeers.value.firstOrNull { it.contactId == contactId }
+        if (lanDiscovered != null) {
+            scope.launch { connectToLanPeer(lanDiscovered, autoApprove = true) }
+        } else if (!peer?.peerHost.isNullOrBlank() && peer.peerPort != null) {
+            scope.launch { connectByHostPort(peer.peerHost, peer.peerPort) }
+        }
+        return Result.success(MessageStatus.PENDING)
     }
 
-    suspend fun retryPendingMessage(messageId: String) = withContext(Dispatchers.IO) {
-        val msg = dao.getMessage(messageId) ?: return@withContext
-        flushPendingMessages(msg.contactId)
+    fun sendTypingIndicator(contactId: String, isTyping: Boolean) {
+        val localId = cachedLocalContactId ?: return
+        if (!isPeerConnected(contactId)) return
+        val envelope = P2pWireEnvelope(
+            messageId = UUID.randomUUID().toString(),
+            type = "TYPING",
+            senderId = localId,
+            timestamp = System.currentTimeMillis(),
+            isTyping = isTyping
+        )
+        sendRawFrame(contactId, json.encodeToString(envelope))
     }
 
-    suspend fun deleteLocalMessage(messageId: String) = withContext(Dispatchers.IO) {
-        dao.deleteMessage(messageId)
+    suspend fun deleteMessage(messageId: String) {
         dao.removePendingMessage(messageId)
+        dao.deleteMessage(messageId)
     }
 
     suspend fun queueFileTransfer(contactId: String, uri: Uri): Result<FileTransferEntity> {
         val result = fileTransferEngine.queueOutgoingFile(contactId, uri)
-        result.getOrNull()?.let { transfer ->
+        result.onSuccess { transfer ->
             val now = System.currentTimeMillis()
+            val preview = "File: ${transfer.fileName}"
             dao.insertMessageIfAbsent(
                 ChatMessageEntity(
-                    messageId = UUID.randomUUID().toString(),
+                    messageId = "file_${transfer.transferId}",
                     contactId = contactId,
                     isOutgoing = true,
-                    body = "File: ${transfer.fileName}",
+                    body = keystoreVault.encryptText(preview),
                     messageType = "FILE_META",
                     fileTransferId = transfer.transferId,
-                    status = MessageStatus.PENDING.name,
-                    timestamp = now
+                    status = if (isPeerConnected(contactId)) MessageStatus.SENT.name else MessageStatus.PENDING.name,
+                    timestamp = now,
+                    e2eeVerified = dao.getVerification(contactId)?.isVerified == true
                 )
             )
-            dao.updateLastMessage(contactId, "📎 ${transfer.fileName}", now)
+            dao.updateLastMessage(contactId, keystoreVault.encryptText(preview), now)
         }
         return result
     }
 
-    private suspend fun trySendEncryptedChat(
-        localId: String,
+    fun pauseTransfer(transferId: String) = fileTransferEngine.pauseTransfer(transferId)
+    fun resumeTransfer(transferId: String) = fileTransferEngine.startOrResumeOutgoing(transferId)
+
+    suspend fun markContactVerified(contactId: String) {
+        val contact = dao.getContact(contactId) ?: return
+        val pubKey = contact.publicIdentityKeyB64 ?: return
+        e2eeManager.markContactVerified(contactId, pubKey)
+        refreshDiagnostics()
+    }
+
+    suspend fun markMessagesAsRead(contactId: String) {
+        dao.clearUnread(contactId)
+    }
+
+    suspend fun setThemeMode(mode: ThemeMode) = preferences.setThemeMode(mode)
+    suspend fun setBackgroundMode(mode: BackgroundMode) = preferences.setBackgroundMode(mode)
+    suspend fun setWarnOnKeyChange(enabled: Boolean) = preferences.setWarnOnKeyChange(enabled)
+
+    suspend fun deleteAllLocalData() {
+        lanManager.stop()
+        webRtcManager.shutdownAll()
+        readySessionPeers.clear()
+        keystoreVault.clearAll()
+        preferences.clearAll()
+        PrivateLinkDatabase.closeAndDelete(context)
+    }
+
+    fun isPeerConnected(contactId: String): Boolean =
+        lanManager.isConnected(contactId) || webRtcManager.isDataChannelOpen(contactId)
+
+    private fun runBlockingHasSessionFallback(contactId: String): Boolean =
+        readySessionPeers.contains(contactId)
+
+    private fun sendRawFrame(contactId: String, envelopeJson: String): Boolean {
+        if (lanManager.isConnected(contactId) && lanManager.sendFrame(contactId, envelopeJson)) {
+            return true
+        }
+        return webRtcManager.sendText(contactId, envelopeJson)
+    }
+
+    private suspend fun sendHandshakeOverLan(peerKey: String, host: String, port: Int) {
+        val material = runCatching { e2eeManager.prepareHandshake(peerKey) }.getOrNull() ?: return
+        val env = P2pWireEnvelope(
+            messageId = UUID.randomUUID().toString(),
+            type = "HANDSHAKE",
+            senderId = material.contactId,
+            timestamp = material.timestamp,
+            displayName = material.displayName,
+            publicIdentityKeyB64 = material.publicIdentityKeyB64,
+            ephemeralPublicKeyB64 = material.ephemeralPublicKeyB64,
+            signatureB64 = material.signatureB64,
+            listenPort = lanManager.listenPort.value
+        )
+        lanManager.sendFrameToPeerKey(peerKey, json.encodeToString(env))
+    }
+
+    private suspend fun sendHandshakeOverWebRtc(contactId: String) {
+        val peerKey = "webrtc:$contactId"
+        val material = runCatching { e2eeManager.prepareHandshake(peerKey) }.getOrNull() ?: return
+        val env = P2pWireEnvelope(
+            messageId = UUID.randomUUID().toString(),
+            type = "HANDSHAKE",
+            senderId = material.contactId,
+            timestamp = material.timestamp,
+            displayName = material.displayName,
+            publicIdentityKeyB64 = material.publicIdentityKeyB64,
+            ephemeralPublicKeyB64 = material.ephemeralPublicKeyB64,
+            signatureB64 = material.signatureB64
+        )
+        webRtcManager.sendText(contactId, json.encodeToString(env))
+    }
+
+    private suspend fun encryptAndSendPayload(
         contactId: String,
         messageId: String,
-        payloadJson: String
+        type: String,
+        payloadJson: String,
+        timestamp: Long
     ): Boolean {
-        if (!webRtcManager.isDataChannelOpen(contactId)) return false
-        if (!signalManager.hasSession(contactId)) return false
-        return runCatching {
-            val encrypted = signalManager.encrypt(contactId, payloadJson.toByteArray(Charsets.UTF_8))
-            val envelope = P2pWireEnvelope(
-                messageId = messageId,
-                type = "CHAT",
-                senderId = localId,
-                timestamp = System.currentTimeMillis(),
-                signalType = encrypted.type,
-                ciphertextB64 = encrypted.ciphertextB64
-            )
-            webRtcManager.sendText(contactId, json.encodeToString(envelope))
-        }.getOrDefault(false)
+        val encrypted = e2eeManager.encryptForPeer(contactId, messageId, payloadJson).getOrNull()
+            ?: return false
+        val localId = cachedLocalContactId ?: return false
+        val env = P2pWireEnvelope(
+            messageId = messageId,
+            type = type,
+            senderId = localId,
+            timestamp = timestamp,
+            ratchetIndex = encrypted.ratchetIndex,
+            ivB64 = encrypted.ivB64,
+            ciphertextB64 = encrypted.ciphertextB64
+        )
+        return sendRawFrame(contactId, json.encodeToString(env))
     }
 
     private suspend fun sendEncryptedFileMeta(
         contactId: String,
         meta: DecryptedFileMetaPayload
     ): Boolean {
-        if (!webRtcManager.isDataChannelOpen(contactId)) return false
-        val me = signalManager.ensureLoaded() ?: return false
-        if (!signalManager.hasSession(contactId)) return false
-        return runCatching {
-            val metaBytes = json.encodeToString(meta).toByteArray(Charsets.UTF_8)
-            val encrypted = signalManager.encrypt(contactId, metaBytes)
-            val envelope = P2pWireEnvelope(
-                messageId = "meta:${meta.transferId}",
-                type = "FILE_META",
-                senderId = me.contactId,
-                timestamp = System.currentTimeMillis(),
-                signalType = encrypted.type,
-                ciphertextB64 = encrypted.ciphertextB64,
-                transferId = meta.transferId
-            )
-            webRtcManager.sendText(contactId, json.encodeToString(envelope))
-        }.getOrDefault(false)
+        return encryptAndSendPayload(
+            contactId = contactId,
+            messageId = "fmeta_${meta.transferId}",
+            type = "FILE_META",
+            payloadJson = json.encodeToString(meta),
+            timestamp = System.currentTimeMillis()
+        )
     }
 
-    private suspend fun flushPendingMessages(contactId: String) {
-        if (!webRtcManager.isDataChannelOpen(contactId)) return
-        val me = signalManager.ensureLoaded() ?: return
-        val pendingList = dao.getPendingMessagesForContact(contactId)
-        for (item in pendingList) {
-            val ok = trySendEncryptedChat(me.contactId, contactId, item.messageId, item.payloadJson)
-            if (ok) {
-                dao.updateMessageStatus(item.messageId, MessageStatus.SENT.name)
-                dao.removePendingMessage(item.messageId)
-            } else {
-                dao.recordPendingAttempt(
-                    item.messageId,
-                    System.currentTimeMillis(),
-                    "Waiting for Signal E2EE session or open DataChannel"
+    private suspend fun handleIncomingEnvelope(
+        rawJson: String,
+        lanPeerKey: String?,
+        lanHost: String?,
+        fromWebRtcContactId: String?
+    ) {
+        val env = runCatching { json.decodeFromString<P2pWireEnvelope>(rawJson) }.getOrNull() ?: return
+        val senderId = env.senderId
+        if (!ContactIdGenerator.isValid(senderId)) return
+        if (dao.isBlocked(senderId)) return
+
+        when (env.type) {
+            "HANDSHAKE" -> {
+                val pubKey = env.publicIdentityKeyB64 ?: return
+                val ephKey = env.ephemeralPublicKeyB64 ?: return
+                val sig = env.signatureB64 ?: return
+                val peerKey = lanPeerKey ?: "webrtc:${fromWebRtcContactId ?: senderId}"
+
+                if (lanPeerKey != null) {
+                    lanManager.bindPeerContactId(lanPeerKey, senderId)
+                }
+
+                val now = System.currentTimeMillis()
+                val existing = dao.getContact(senderId)
+                val fpHex = runCatching { E2eeCryptoCore.computeFingerprintHex(pubKey) }.getOrNull()
+                dao.upsertContact(
+                    (existing ?: ContactEntity(
+                        contactId = senderId,
+                        displayName = env.displayName?.ifBlank { "Peer ${senderId.takeLast(4)}" } ?: "Peer ${senderId.takeLast(4)}",
+                        addedAt = now
+                    )).copy(
+                        displayName = env.displayName?.ifBlank { existing?.displayName ?: senderId } ?: existing?.displayName ?: senderId,
+                        publicIdentityKeyB64 = pubKey,
+                        keyFingerprintHex = fpHex,
+                        peerHost = lanHost ?: existing?.peerHost,
+                        peerPort = env.listenPort?.takeIf { it in 1..65535 } ?: existing?.peerPort,
+                        isOnlinePresence = true,
+                        lastSeenAt = now
+                    )
                 )
-            }
-        }
-    }
+                if (dao.getRelationship(senderId) == null) {
+                    dao.approveContactAtomic(senderId, now)
+                }
 
-    private suspend fun handleIncomingP2pData(incoming: WebRtcPeerManager.IncomingDataMessage) {
-        if (incoming.isBinary) return
-        val envelope = runCatching {
-            json.decodeFromString<P2pWireEnvelope>(String(incoming.bytes, Charsets.UTF_8))
-        }.getOrNull() ?: return
-
-        if (dao.isBlocked(envelope.senderId)) return
-        val me = signalManager.ensureLoaded() ?: return
-
-        when (envelope.type) {
-            "CHAT" -> {
-                val decryptedBytes = runCatching {
-                    signalManager.decrypt(
-                        envelope.senderId,
-                        SignalProtocolManager.EncryptedEnvelope(
-                            type = envelope.signalType,
-                            ciphertextB64 = envelope.ciphertextB64
+                val hsResult = e2eeManager.completeHandshake(
+                    peerKey = peerKey,
+                    peerContactId = senderId,
+                    peerPublicIdentityKeyB64 = pubKey,
+                    peerEphemeralPubB64 = ephKey,
+                    handshakeTimestamp = env.timestamp,
+                    signatureB64 = sig
+                )
+                if (hsResult.isSuccess) {
+                    readySessionPeers.add(senderId)
+                    val (_, keyChanged) = hsResult.getOrThrow()
+                    val transport = if (lanPeerKey != null) P2pTransport.LAN else P2pTransport.WEBRTC
+                    val phase = if (transport == P2pTransport.LAN) ConnectionPhase.LAN_CONNECTED else ConnectionPhase.WEBRTC_CONNECTED
+                    val verification = dao.getVerification(senderId)
+                    val e2eeState = when {
+                        keyChanged -> E2eeSessionStatus.KEY_CHANGED_WARNING
+                        verification?.isVerified == true -> E2eeSessionStatus.VERIFIED
+                        else -> E2eeSessionStatus.ESTABLISHED_UNVERIFIED
+                    }
+                    dao.upsertConnectionState(
+                        ConnectionStateEntity(
+                            contactId = senderId,
+                            phase = phase.name,
+                            transport = transport.name,
+                            iceGatheringState = "COMPLETE",
+                            iceConnectionState = "CONNECTED",
+                            dataChannelState = "OPEN",
+                            e2eeState = e2eeState.name,
+                            lastConnectedAt = now,
+                            updatedAt = now
                         )
                     )
-                }.getOrNull() ?: return
+                    flushPendingMessages(senderId)
+                    fileTransferEngine.resumePendingTransfersForPeer(senderId)
+                    refreshDiagnostics()
+                }
+            }
+
+            "TYPING" -> {
+                val isTyping = env.isTyping ?: false
+                typingClearJobs.remove(senderId)?.cancel()
+                if (isTyping) {
+                    _typingPeers.value = _typingPeers.value + senderId
+                    typingClearJobs[senderId] = scope.launch {
+                        delay(4_000)
+                        _typingPeers.value = _typingPeers.value - senderId
+                    }
+                } else {
+                    _typingPeers.value = _typingPeers.value - senderId
+                }
+            }
+
+            "CHAT" -> {
+                val plaintext = e2eeManager.decryptFromPeer(
+                    peerContactId = senderId,
+                    messageId = env.messageId,
+                    ciphertextB64 = env.ciphertextB64,
+                    ivB64 = env.ivB64,
+                    ratchetIndex = env.ratchetIndex
+                ).getOrNull() ?: return
+
                 val payload = runCatching {
-                    json.decodeFromString<DecryptedChatPayload>(String(decryptedBytes, Charsets.UTF_8))
+                    json.decodeFromString<DecryptedChatPayload>(plaintext)
                 }.getOrNull() ?: return
 
-                // Prevent duplicate delivery using unique messageId
                 val inserted = dao.insertMessageIfAbsent(
                     ChatMessageEntity(
                         messageId = payload.messageId,
-                        contactId = envelope.senderId,
+                        contactId = senderId,
                         isOutgoing = false,
-                        body = payload.body,
+                        body = keystoreVault.encryptText(payload.body),
                         messageType = "TEXT",
                         replyToMessageId = payload.replyToMessageId,
-                        replyToPreview = payload.replyToPreview,
+                        replyToPreview = payload.replyToPreview?.let { keystoreVault.encryptText(it) },
                         status = MessageStatus.DELIVERED.name,
                         timestamp = payload.timestamp,
-                        e2eeVerified = dao.getVerification(envelope.senderId)?.isVerified ?: false
+                        deliveredAt = System.currentTimeMillis(),
+                        e2eeVerified = dao.getVerification(senderId)?.isVerified == true
                     )
                 )
                 if (inserted != -1L) {
-                    dao.updateLastMessage(envelope.senderId, payload.body.take(80), payload.timestamp)
-                    if (_activeContactId.value != envelope.senderId) {
-                        dao.incrementUnread(envelope.senderId)
+                    dao.updateLastMessage(senderId, keystoreVault.encryptText(payload.body.take(80)), payload.timestamp)
+                    if (_activeChatPeerId.value != senderId) {
+                        dao.incrementUnread(senderId)
                     }
                 }
-                // Always send delivery acknowledgement back directly over DataChannel
-                val ack = P2pWireEnvelope(
-                    messageId = UUID.randomUUID().toString(),
-                    type = "ACK_DELIVERED",
-                    senderId = me.contactId,
-                    timestamp = System.currentTimeMillis(),
-                    referenceMessageId = payload.messageId
-                )
-                webRtcManager.sendText(envelope.senderId, json.encodeToString(ack))
+                _typingPeers.value = _typingPeers.value - senderId
+
+                val ackType = if (_activeChatPeerId.value == senderId) "ACK_READ" else "ACK_DELIVERED"
+                cachedLocalContactId?.let { localId ->
+                    val ack = P2pWireEnvelope(
+                        messageId = UUID.randomUUID().toString(),
+                        type = ackType,
+                        senderId = localId,
+                        timestamp = System.currentTimeMillis(),
+                        referenceMessageId = payload.messageId
+                    )
+                    sendRawFrame(senderId, json.encodeToString(ack))
+                }
             }
 
             "ACK_DELIVERED" -> {
-                val refId = envelope.referenceMessageId ?: return
-                dao.markMessageDelivered(refId, System.currentTimeMillis())
-                dao.removePendingMessage(refId)
+                val refId = env.referenceMessageId ?: return
+                dao.markMessageDelivered(refId, env.timestamp)
             }
 
             "ACK_READ" -> {
-                val refId = envelope.referenceMessageId ?: return
-                dao.markMessageRead(refId, System.currentTimeMillis())
+                val refId = env.referenceMessageId ?: return
+                dao.markMessageRead(refId, env.timestamp)
             }
 
             "FILE_META" -> {
-                val decryptedBytes = runCatching {
-                    signalManager.decrypt(
-                        envelope.senderId,
-                        SignalProtocolManager.EncryptedEnvelope(
-                            type = envelope.signalType,
-                            ciphertextB64 = envelope.ciphertextB64
-                        )
-                    )
-                }.getOrNull() ?: return
+                val plaintext = e2eeManager.decryptFromPeer(
+                    peerContactId = senderId,
+                    messageId = env.messageId,
+                    ciphertextB64 = env.ciphertextB64,
+                    ivB64 = env.ivB64,
+                    ratchetIndex = env.ratchetIndex
+                ).getOrNull() ?: return
                 val meta = runCatching {
-                    json.decodeFromString<DecryptedFileMetaPayload>(String(decryptedBytes, Charsets.UTF_8))
+                    json.decodeFromString<DecryptedFileMetaPayload>(plaintext)
                 }.getOrNull() ?: return
-                fileTransferEngine.handleIncomingFileMeta(envelope.senderId, meta)
+                fileTransferEngine.handleIncomingFileMeta(senderId, meta)
+                val preview = "File: ${meta.fileName}"
+                dao.insertMessageIfAbsent(
+                    ChatMessageEntity(
+                        messageId = "file_${meta.transferId}",
+                        contactId = senderId,
+                        isOutgoing = false,
+                        body = keystoreVault.encryptText(preview),
+                        messageType = "FILE_META",
+                        fileTransferId = meta.transferId,
+                        status = MessageStatus.DELIVERED.name,
+                        timestamp = env.timestamp,
+                        e2eeVerified = dao.getVerification(senderId)?.isVerified == true
+                    )
+                )
+                dao.updateLastMessage(senderId, keystoreVault.encryptText(preview), env.timestamp)
+                if (_activeChatPeerId.value != senderId) {
+                    dao.incrementUnread(senderId)
+                }
             }
 
             "FILE_CHUNK" -> {
-                fileTransferEngine.handleIncomingFileChunk(envelope)
-            }
-        }
-    }
-
-    private suspend fun handleSignalingEvent(event: SignalingEvent) {
-        when (event) {
-            is SignalingEvent.ChatRequestReceived -> {
-                if (dao.isBlocked(event.fromContactId)) return
-                val now = System.currentTimeMillis()
-                val existing = dao.getContact(event.fromContactId)
-                dao.upsertContact(
-                    ContactEntity(
-                        contactId = event.fromContactId,
-                        displayName = event.displayName ?: existing?.displayName ?: "Contact ${event.fromContactId.takeLast(4)}",
-                        publicIdentityKeyB64 = event.publicKeyBundle?.identityKeyB64 ?: existing?.publicIdentityKeyB64,
-                        addedAt = existing?.addedAt ?: now
-                    )
-                )
-                dao.upsertRelationship(
-                    ContactRelationshipEntity(
-                        contactId = event.fromContactId,
-                        status = RelationshipStatus.PENDING_INCOMING.name,
-                        requestedAt = event.timestamp,
-                        updatedAt = now,
-                        syncedWithServer = true
-                    )
-                )
+                fileTransferEngine.handleIncomingFileChunk(env)
             }
 
-            is SignalingEvent.ChatRequestResponded -> {
+            "CHAT_RESPONSE" -> {
+                val approved = env.approved ?: return
                 val now = System.currentTimeMillis()
-                if (event.accepted) {
-                    dao.approveContactAtomic(event.fromContactId, now)
-                    initiateP2pConnection(event.fromContactId)
+                if (approved) {
+                    dao.approveContactAtomic(senderId, now)
                 } else {
                     dao.upsertRelationship(
                         ContactRelationshipEntity(
-                            contactId = event.fromContactId,
+                            contactId = senderId,
                             status = RelationshipStatus.DECLINED.name,
                             requestedAt = now,
-                            updatedAt = now,
-                            syncedWithServer = true
+                            updatedAt = now
                         )
                     )
                 }
             }
-
-            is SignalingEvent.SdpOfferReceived -> {
-                if (!dao.isBlocked(event.fromContactId)) {
-                    webRtcManager.handleRemoteOffer(event.fromContactId, event.sdp)
-                }
-            }
-
-            is SignalingEvent.SdpAnswerReceived -> {
-                webRtcManager.handleRemoteAnswer(event.fromContactId, event.sdp)
-            }
-
-            is SignalingEvent.IceCandidateReceived -> {
-                webRtcManager.addRemoteIceCandidate(
-                    event.fromContactId,
-                    event.sdpMid,
-                    event.sdpMLineIndex,
-                    event.candidate
-                )
-            }
-
-            is SignalingEvent.PresenceChanged -> {
-                dao.updatePresence(event.contactId, event.online, event.timestamp)
-            }
-
-            is SignalingEvent.ProtocolError -> Unit
         }
     }
 
-    private suspend fun computeE2eeStatus(contactId: String): E2eeSessionStatus {
-        val verification = dao.getVerification(contactId)
-        if (verification?.keyChangedWarning == true) return E2eeSessionStatus.KEY_CHANGED_WARNING
-        if (verification?.isVerified == true) return E2eeSessionStatus.VERIFIED
-        return if (signalManager.hasSession(contactId)) {
-            E2eeSessionStatus.ESTABLISHED_UNVERIFIED
-        } else {
-            E2eeSessionStatus.NOT_ESTABLISHED
-        }
-    }
-
-    // --- Settings Actions ---
-    suspend fun setBackgroundMode(mode: BackgroundMode) {
-        preferences.setBackgroundMode(mode)
-        when (mode) {
-            BackgroundMode.NORMAL -> {
-                PrivateLinkForegroundService.stop(context)
-                PendingRetryWorker.schedule(context)
-            }
-            BackgroundMode.ALWAYS_CONNECTED -> {
-                PendingRetryWorker.schedule(context)
-                PrivateLinkForegroundService.start(context)
+    private suspend fun flushPendingMessages(contactId: String) {
+        if (!isPeerConnected(contactId) || !e2eeManager.hasSession(contactId)) return
+        val pendingList = dao.getPendingMessagesForContact(contactId)
+        for (pending in pendingList) {
+            val plaintextPayload = keystoreVault.decryptText(pending.payloadJson)
+            val sent = encryptAndSendPayload(
+                contactId = contactId,
+                messageId = pending.messageId,
+                type = "CHAT",
+                payloadJson = plaintextPayload,
+                timestamp = System.currentTimeMillis()
+            )
+            if (sent) {
+                dao.removePendingMessage(pending.messageId)
+                dao.updateMessageStatus(pending.messageId, MessageStatus.SENT.name)
+            } else {
+                dao.recordPendingAttempt(pending.messageId, System.currentTimeMillis(), "Channel busy or closed")
+                break
             }
         }
     }
 
-    suspend fun setThemeMode(mode: ThemeMode) = preferences.setThemeMode(mode)
-
-    suspend fun wipeAllLocalData() = withContext(Dispatchers.IO) {
-        webRtcManager.shutdownAll()
-        serverAdapter.disconnectWebSocket()
-        PrivateLinkForegroundService.stop(context)
-        PendingRetryWorker.cancel(context)
-        signalManager.clearInMemoryKeys()
-        preferences.clearAll()
-        PrivateLinkDatabase.closeAndDelete(context)
-        keystoreVault.clearAll()
+    private suspend fun updatePeerOfflineIfUnconnected(contactId: String) {
+        if (isPeerConnected(contactId)) return
+        readySessionPeers.remove(contactId)
+        val now = System.currentTimeMillis()
+        dao.updatePresence(contactId, false, now)
+        dao.upsertConnectionState(
+            ConnectionStateEntity(
+                contactId = contactId,
+                phase = ConnectionPhase.PEER_OFFLINE.name,
+                transport = P2pTransport.NONE.name,
+                iceGatheringState = "CLOSED",
+                iceConnectionState = "CLOSED",
+                dataChannelState = "CLOSED",
+                e2eeState = if (e2eeManager.hasSession(contactId)) {
+                    E2eeSessionStatus.ESTABLISHED_UNVERIFIED.name
+                } else {
+                    E2eeSessionStatus.NOT_ESTABLISHED.name
+                },
+                updatedAt = now
+            )
+        )
     }
 
-    fun formatSafetyNumber(raw: String): String = signalManager.formatSafetyNumberGroups(raw)
-
-    fun onAppForeground() {
-        scope.launch {
-            if (dao.getUserIdentity() != null) {
-                serverAdapter.checkHealthWithWakeup(maxAttempts = 2)
-                if (serverAdapter.config.value.hasMinimumSignalingContract()) {
-                    reconnectSignaling()
-                }
-            }
+    private fun refreshDiagnostics() {
+        val lanCount = lanManager.connectedContactIds.value.size
+        val webRtcCount = webRtcManager.peerSnapshots.value.values.count { it.phase.isConnected }
+        val phase = when {
+            lanCount > 0 -> ConnectionPhase.LAN_CONNECTED
+            webRtcCount > 0 -> ConnectionPhase.WEBRTC_CONNECTED
+            lanManager.listenPort.value > 0 -> ConnectionPhase.DISCOVERING
+            else -> ConnectionPhase.OFFLINE
         }
-    }
-
-    companion object {
-        private const val KEY_SERVER_AUTH_TOKEN = "render_server_auth_token"
+        _diagnostics.value = _diagnostics.value.copy(
+            nsdStatus = lanManager.nsdStatus.value,
+            localIpAddress = lanManager.localIp.value,
+            localListenPort = lanManager.listenPort.value,
+            discoveredLanCount = lanManager.discoveredPeers.value.size,
+            connectedLanCount = lanCount,
+            connectedWebRtcCount = webRtcCount,
+            p2pPhase = phase,
+            discoveredPeers = lanManager.discoveredPeers.value
+        )
     }
 }

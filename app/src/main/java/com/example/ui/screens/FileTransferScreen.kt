@@ -1,8 +1,8 @@
 package com.example.ui.screens
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -14,11 +14,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.FolderShared
-import androidx.compose.material.icons.rounded.Pause
-import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.Warning
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -29,7 +25,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -39,9 +34,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.local.FileTransferEntity
 import com.example.domain.TransferStatus
+import com.example.ui.components.AppIcons
 import com.example.ui.components.HonestInfoBanner
 import com.example.ui.components.StatusPill
-import kotlin.math.max
+import com.example.ui.theme.JetBrainsMonoFontFamily
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -51,51 +47,43 @@ fun FileTransferScreen(
     onResume: (String) -> Unit
 ) {
     Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
-            TopAppBar(
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
-                title = { Text("File Transfers", style = MaterialTheme.typography.headlineSmall) }
-            )
+            TopAppBar(title = { Text("Direct File Transfers", fontWeight = FontWeight.Bold) })
         }
     ) { padding ->
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(padding),
-            contentPadding = PaddingValues(16.dp),
+                .padding(padding)
+                .padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             item {
                 HonestInfoBanner(
-                    title = "Direct Device-to-Device Transfers",
-                    body = "Files are chunked (64 KB), encrypted per-chunk with AES-256-GCM, and verified with SHA-256 directly over WebRTC DataChannel. Nothing is ever uploaded to Render or cloud storage.",
-                    accentColor = MaterialTheme.colorScheme.secondary,
-                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                    icon = Icons.Rounded.FolderShared
+                    title = "64 KB Chunked · AES-256-GCM · SHA-256",
+                    body = "Files stream directly phone-to-phone over Wi-Fi or WebRTC DataChannel with zero cloud upload."
                 )
             }
 
             if (transfers.isEmpty()) {
                 item {
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-                        modifier = Modifier.fillMaxWidth()
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 48.dp),
+                        contentAlignment = Alignment.Center
                     ) {
-                        Column(
-                            modifier = Modifier.padding(24.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             Icon(
-                                Icons.Rounded.FolderShared,
+                                AppIcons.Folder,
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(40.dp)
+                                modifier = Modifier.size(48.dp)
                             )
-                            Text("No file transfers yet", style = MaterialTheme.typography.titleMedium)
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Text("No file transfers yet", fontWeight = FontWeight.SemiBold)
                             Text(
-                                "Open a chat and tap the paperclip icon to send an image, video, audio file, or document directly peer-to-peer.",
+                                "Attach photos, videos, or documents inside any chat.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -104,128 +92,92 @@ fun FileTransferScreen(
                 }
             } else {
                 items(transfers, key = { it.transferId }) { transfer ->
-                    TransferItemCard(transfer, onPause, onResume)
+                    TransferCard(transfer, onPause, onResume)
                 }
             }
+            item { Spacer(modifier = Modifier.height(20.dp)) }
         }
     }
 }
 
 @Composable
-private fun TransferItemCard(
-    transfer: FileTransferEntity,
+private fun TransferCard(
+    t: FileTransferEntity,
     onPause: (String) -> Unit,
     onResume: (String) -> Unit
 ) {
-    val status = TransferStatus.from(transfer.status)
-    val progress = if (transfer.totalBytes > 0L) {
-        (transfer.bytesTransferred.toFloat() / transfer.totalBytes.toFloat()).coerceIn(0f, 1f)
-    } else 0f
-    val pct = (progress * 100).toInt()
-    val speedKb = transfer.bytesPerSecond / 1024L
-    val remainingBytes = max(0L, transfer.totalBytes - transfer.bytesTransferred)
-    val etaSeconds = if (transfer.bytesPerSecond > 0L) remainingBytes / transfer.bytesPerSecond else null
-
-    val (pillColor, pillBg, icon) = when (status) {
-        TransferStatus.COMPLETED -> Triple(
-            MaterialTheme.colorScheme.primary,
-            MaterialTheme.colorScheme.primaryContainer,
-            Icons.Rounded.CheckCircle
-        )
-        TransferStatus.FAILED, TransferStatus.HASH_MISMATCH -> Triple(
-            MaterialTheme.colorScheme.error,
-            MaterialTheme.colorScheme.errorContainer,
-            Icons.Rounded.Warning
-        )
-        else -> Triple(
-            MaterialTheme.colorScheme.secondary,
-            MaterialTheme.colorScheme.secondaryContainer,
-            null
-        )
+    val progress = if (t.totalBytes > 0) (t.bytesTransferred.toFloat() / t.totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
+    val statusColor = when (TransferStatus.from(t.status)) {
+        TransferStatus.COMPLETED -> MaterialTheme.colorScheme.primary
+        TransferStatus.FAILED, TransferStatus.HASH_MISMATCH -> MaterialTheme.colorScheme.error
+        TransferStatus.ACTIVE -> MaterialTheme.colorScheme.secondary
+        else -> MaterialTheme.colorScheme.tertiary
     }
-
     Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-        shape = MaterialTheme.shapes.medium,
-        modifier = Modifier.fillMaxWidth()
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
     ) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(AppIcons.Folder, contentDescription = null, tint = statusColor, modifier = Modifier.size(22.dp))
+                Spacer(modifier = Modifier.width(10.dp))
                 Column(modifier = Modifier.weight(1f)) {
+                    Text(t.fileName, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(
-                        text = transfer.fileName,
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = "${if (transfer.isOutgoing) "Sending to" else "Receiving from"} ${transfer.contactId.takeLast(4)} · ${formatBytes(transfer.bytesTransferred)} / ${formatBytes(transfer.totalBytes)}",
+                        text = "${if (t.isOutgoing) "Sending" else "Receiving"} · ${formatBytes(t.bytesTransferred)} / ${formatBytes(t.totalBytes)}",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                if (transfer.isOutgoing && status == TransferStatus.ACTIVE) {
+                if (t.isOutgoing && (t.status == TransferStatus.ACTIVE.name || t.status == TransferStatus.QUEUED.name)) {
                     IconButton(
-                        onClick = { onPause(transfer.transferId) },
-                        modifier = Modifier.testTag("pause_transfer_${transfer.transferId}")
+                        onClick = { onPause(t.transferId) },
+                        modifier = Modifier.testTag("pause_transfer_${t.transferId}")
                     ) {
-                        Icon(Icons.Rounded.Pause, contentDescription = "Pause transfer")
+                        Icon(AppIcons.Pause, contentDescription = "Pause transfer")
                     }
-                } else if (transfer.isOutgoing && status in listOf(TransferStatus.PAUSED, TransferStatus.INTERRUPTED, TransferStatus.QUEUED)) {
+                } else if (t.isOutgoing && (t.status == TransferStatus.PAUSED.name || t.status == TransferStatus.INTERRUPTED.name)) {
                     IconButton(
-                        onClick = { onResume(transfer.transferId) },
-                        modifier = Modifier.testTag("resume_transfer_${transfer.transferId}")
+                        onClick = { onResume(t.transferId) },
+                        modifier = Modifier.testTag("resume_transfer_${t.transferId}")
                     ) {
-                        Icon(Icons.Rounded.PlayArrow, contentDescription = "Resume transfer")
+                        Icon(Icons.Filled.PlayArrow, contentDescription = "Resume transfer")
                     }
                 }
             }
-
             LinearProgressIndicator(
                 progress = { progress },
-                modifier = Modifier.fillMaxWidth().height(6.dp),
-                color = pillColor,
-                trackColor = MaterialTheme.colorScheme.surfaceContainerHighest
+                modifier = Modifier.fillMaxWidth(),
+                color = statusColor
             )
-
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                StatusPill(label = "${status.name} · $pct%", color = pillColor, containerColor = pillBg, icon = icon)
+                StatusPill(
+                    label = t.status,
+                    color = statusColor,
+                    containerColor = statusColor.copy(alpha = 0.14f)
+                )
                 Text(
-                    text = buildString {
-                        append("Chunk ${transfer.completedChunks}/${transfer.totalChunks}")
-                        if (speedKb > 0L) append(" · ${speedKb} KB/s")
-                        if (etaSeconds != null && status == TransferStatus.ACTIVE) append(" · ETA ${etaSeconds}s")
-                    },
+                    text = "SHA-256: ${t.expectedSha256Hex.take(10)}...",
+                    fontFamily = JetBrainsMonoFontFamily,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-
-            Text(
-                text = "SHA-256: ${transfer.expectedSha256Hex.take(16)}… ${if (transfer.verifiedSha256Hex != null && transfer.verifiedSha256Hex == transfer.expectedSha256Hex) "(Verified)" else ""}",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-
-            if (!transfer.errorMessage.isNullOrBlank()) {
-                Spacer(modifier = Modifier.width(2.dp))
-                Text(
-                    text = transfer.errorMessage,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error
-                )
+            t.errorMessage?.let {
+                Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
             }
         }
     }
 }
 
-private fun formatBytes(bytes: Long): String = when {
-    bytes >= 1_048_576 -> "%.1f MB".format(bytes / 1_048_576.0)
-    bytes >= 1_024 -> "%.1f KB".format(bytes / 1_024.0)
-    else -> "$bytes B"
+private fun formatBytes(bytes: Long): String {
+    return when {
+        bytes >= 1_048_576L -> "%.1f MB".format(bytes / 1_048_576.0)
+        bytes >= 1024L -> "%.1f KB".format(bytes / 1024.0)
+        else -> "$bytes B"
+    }
 }
